@@ -127,6 +127,9 @@ jobs:
       - name: Report success
         if: success()
         run: |
+          # the committed diff is the input of the AI pre-review (Flow "DA - AI Pre-Review" runs on PR Open)
+          git show --format= --patch HEAD -- force-app | head -c 60000 > commit-diff.txt
+          python3 scripts/sfapi.py update "$BRANCH" "Commit_Diff__c@=commit-diff.txt"
           bash scripts/report-status.sh "$BRANCH" "PR Open" "" \
             "PR_Number__c=${{ steps.pr.outputs.number }}" \
             "PR_URL__c='${{ steps.pr.outputs.url }}'" \
