@@ -34,11 +34,31 @@ def run_url():
     return None
 
 
+def token_from_auth_url(auth_url):
+    """force://<clientId>:<clientSecret>:<refreshToken>@<host> -> (instance URL, access token)"""
+    creds, _, host = auth_url[len("force://"):].rpartition("@")
+    client_id, client_secret, refresh = creds.split(":", 2)
+    base = host if host.startswith("http") else f"https://{host}"
+    form = {"grant_type": "refresh_token", "client_id": client_id, "refresh_token": refresh}
+    if client_secret:
+        form["client_secret"] = client_secret
+    req = urllib.request.Request(base.rstrip("/") + "/services/oauth2/token",
+                                 data=urllib.parse.urlencode(form).encode(), method="POST")
+    with urllib.request.urlopen(req) as r:
+        res = json.loads(r.read().decode())
+    return res["instance_url"].rstrip("/"), res["access_token"]
+
+
 class SF:
     def __init__(self, alias="dev"):
-        out = subprocess.run(["sf", "org", "display", "-o", alias, "--json"], capture_output=True, text=True).stdout
-        res = json.loads(out)["result"]
-        self.base, self.token = res["instanceUrl"].rstrip("/"), res["accessToken"]
+        auth_url = os.environ.get("SF_DEV_AUTH_URL", "")
+        if auth_url.startswith("force://"):
+            # CI: newer CLI versions hide access tokens, so exchange the refresh token ourselves
+            self.base, self.token = token_from_auth_url(auth_url)
+        else:
+            out = subprocess.run(["sf", "org", "display", "-o", alias, "--json"], capture_output=True, text=True).stdout
+            res = json.loads(out)["result"]
+            self.base, self.token = res["instanceUrl"].rstrip("/"), res["accessToken"]
 
     def call(self, method, path, body=None):
         url = path if path.startswith("http") else self.base + path
@@ -236,6 +256,13 @@ def main():
     lo.add_argument("branch")
     lo.add_argument("mode")
     a = ap.parse_args()
+    if a.cmd in ("event", "update", "diff-status"):
+        # status write-back must never fail a pipeline step
+        try:
+            {"event": cmd_event, "update": cmd_update, "diff-status": cmd_diff_status}[a.cmd](a)
+        except (SystemExit, Exception) as e:  # noqa: BLE001
+            print(f"::warning::Could not write to the DEV org ({a.cmd}): {e}")
+        return
     {"event": cmd_event, "update": cmd_update, "files-replace": cmd_files_replace, "diff-status": cmd_diff_status,
      "selections": cmd_selections, "leftover": cmd_leftover}[a.cmd](a)
 
