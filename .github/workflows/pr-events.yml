@@ -1,0 +1,64 @@
+# Records reviews and merges of work-branch PRs in the DEV org (Pull Request and Activity tabs),
+# so the agent and the screens can say "your tech lead approved PR #12" without polling GitHub.
+name: pr-events
+
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request:
+    types: [closed, reopened]
+    branches: [qa, uat, main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    env:
+      HEAD: ${{ github.event.pull_request.head.ref }}
+      BASE: ${{ github.event.pull_request.base.ref }}
+      NUMBER: ${{ github.event.pull_request.number }}
+      EVENT: ${{ github.event_name }}
+      ACTION: ${{ github.event.action }}
+      REVIEW_STATE: ${{ github.event.review.state }}
+      REVIEWER: ${{ github.event.review.user.login }}
+      MERGED: ${{ github.event.pull_request.merged }}
+      GH_TOKEN: ${{ github.token }}
+      SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+    steps:
+      - name: Work branches only
+        run: |
+          case "$HEAD" in feature/*|bugfix/*|hotfix/*) echo "WORK=true" >> "$GITHUB_ENV";; *) echo "WORK=false" >> "$GITHUB_ENV";; esac
+      - uses: actions/checkout@v4
+        if: env.WORK == 'true'
+      - uses: actions/setup-node@v4
+        if: env.WORK == 'true'
+        with:
+          node-version: 22
+      - name: Write the review or merge to DEV
+        if: env.WORK == 'true'
+        run: |
+          npm install --global @salesforce/cli@2 >/dev/null
+          bash scripts/sf-login.sh
+          DECISION=$(gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json reviewDecision -q '.reviewDecision // ""')
+          if [[ "$EVENT" == pull_request_review ]]; then
+            case "$REVIEW_STATE" in
+              approved) MSG="$REVIEWER approved PR #$NUMBER"; L=success;;
+              changes_requested) MSG="$REVIEWER requested changes on PR #$NUMBER"; L=error;;
+              dismissed) MSG="A review on PR #$NUMBER was dismissed"; L=info;;
+              *) MSG="$REVIEWER commented on PR #$NUMBER"; L=info;;
+            esac
+            python3 scripts/sfapi.py update "$HEAD" "Review_Decision__c=${DECISION:-REVIEW_REQUIRED}"
+            python3 scripts/sfapi.py event "$HEAD" github "$L" "$MSG"
+          elif [[ "$ACTION" == closed && "$MERGED" == true ]]; then
+            python3 scripts/sfapi.py update "$HEAD" PR_State__c=MERGED "Review_Decision__c=${DECISION:-APPROVED}"
+            python3 scripts/sfapi.py event "$HEAD" github success "PR #$NUMBER merged into $BASE"
+          elif [[ "$ACTION" == closed ]]; then
+            python3 scripts/sfapi.py update "$HEAD" PR_State__c=CLOSED
+            python3 scripts/sfapi.py event "$HEAD" github info "PR #$NUMBER closed without merging"
+          else
+            python3 scripts/sfapi.py update "$HEAD" PR_State__c=OPEN
+            python3 scripts/sfapi.py event "$HEAD" github info "PR #$NUMBER reopened"
+          fi

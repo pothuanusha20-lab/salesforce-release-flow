@@ -44,7 +44,9 @@ jobs:
         run: npm install --global @salesforce/cli@2
 
       - name: Log in to DEV
-        run: bash scripts/sf-login.sh
+        run: |
+          bash scripts/sf-login.sh
+          python3 scripts/sfapi.py event "$BRANCH" sync-dev.yml success "Checkout $TARGET" || true
 
       - name: Deploy the target branch into DEV
         run: |
@@ -53,8 +55,13 @@ jobs:
 
       - name: Report success
         if: success()
-        run: bash scripts/report-status.sh "$BRANCH" "DEV Synced" "" "Synced_At__c=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        run: |
+          bash scripts/report-status.sh "$BRANCH" "DEV Synced" "" "Synced_At__c=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          python3 scripts/sfapi.py event "$BRANCH" sync-dev.yml success "sf project deploy start --target-org dev" || true
+          python3 scripts/sfapi.py event "$BRANCH" agent success "DEV org synced with $TARGET" || true
 
       - name: Report failure
         if: failure()
-        run: bash scripts/report-status.sh "$BRANCH" "Sync Failed" errors.txt || true
+        run: |
+          bash scripts/report-status.sh "$BRANCH" "Sync Failed" errors.txt || true
+          python3 scripts/sfapi.py event "$BRANCH" sync-dev.yml error "Sync from $TARGET failed; see the errors" || true

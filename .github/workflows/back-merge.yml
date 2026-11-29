@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       FROM_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
       GH_TOKEN: ${{ secrets.BOT_TOKEN }}   # bot token so pr-checks runs on the new PR
       SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
     steps:
@@ -30,6 +31,7 @@ jobs:
         id: bm
         run: |
           case "$FROM_BRANCH" in uat) TO=qa;; main) TO=uat;; *) exit 0;; esac
+          echo "TO=$TO" >> "$GITHUB_ENV"
           git fetch origin "$TO" "$FROM_BRANCH"
           if [[ -z "$(git log --oneline "origin/$TO..origin/$FROM_BRANCH")" ]]; then
             echo "$TO already contains everything in $FROM_BRANCH"; exit 0
@@ -41,3 +43,20 @@ jobs:
             --body "Opened automatically after a merge into \`$FROM_BRANCH\`, so these changes are not lost in the next \`$TO\` release. Review and approve like any PR.")
           echo "url=$URL" >> "$GITHUB_OUTPUT"
           echo "Opened $URL"
+
+      - uses: actions/setup-node@v4
+        if: steps.bm.outputs.url != ''
+        with:
+          node-version: 22
+
+      - name: Tell the DEV org
+        if: steps.bm.outputs.url != ''
+        env:
+          URL: ${{ steps.bm.outputs.url }}
+        run: |
+          npm install --global @salesforce/cli@2 >/dev/null
+          bash scripts/sf-login.sh
+          HEADREF=$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base "$FROM_BRANCH" \
+            --search "$SHA" --json headRefName --jq '.[0].headRefName // ""')
+          python3 scripts/sfapi.py update "$HEADREF" "Back_Merge_PR_URL__c=$URL" "Back_Merge_PR_Number__c=${URL##*/}"
+          python3 scripts/sfapi.py event "$HEADREF" back-merge.yml success "Back-merge PR #${URL##*/} opened: $FROM_BRANCH → $TO"

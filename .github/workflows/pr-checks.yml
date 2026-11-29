@@ -1,5 +1,6 @@
 # Runs on every PR into qa, uat or main. The three job names below are the REQUIRED
 # status checks in the branch protection rules: branch-name, target-branch, validate.
+# The report job (not required) writes the results to the DEV org for the Pull Request tab.
 name: pr-checks
 
 on:
@@ -69,6 +70,7 @@ jobs:
         run: |
           case "$BASE" in qa) ORG=qa;; uat) ORG=uat;; main) ORG=prod;; esac
           echo "ORG=$ORG" >> "$GITHUB_ENV"
+          echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
 
       - name: Build delta package (only what this PR changes)
         run: |
@@ -90,8 +92,43 @@ jobs:
 
       - name: Report success
         if: success()
-        run: bash scripts/report-status.sh "$HEAD" "Checks Passed"
+        run: |
+          bash scripts/report-status.sh "$HEAD" "Checks Passed"
+          python3 scripts/sfapi.py update "$HEAD" "Validate_Seconds__c=$(( $(date +%s) - STARTED ))"
 
       - name: Report failure
         if: failure()
         run: bash scripts/report-status.sh "$HEAD" "Checks Failed" errors.txt || true
+
+  report:
+    if: always()
+    needs: [branch-name, target-branch, validate]
+    runs-on: ubuntu-latest
+    env:
+      HEAD: ${{ github.head_ref }}
+      BASE: ${{ github.base_ref }}
+      R_NAME: ${{ needs.branch-name.result }}
+      R_TARGET: ${{ needs.target-branch.result }}
+      R_VALIDATE: ${{ needs.validate.result }}
+      SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+    steps:
+      - name: Skip environment branches
+        run: |
+          case "$HEAD" in feature/*|bugfix/*|hotfix/*) echo "WORK=true" >> "$GITHUB_ENV";; *) echo "WORK=false" >> "$GITHUB_ENV";; esac
+      - uses: actions/checkout@v4
+        if: env.WORK == 'true'
+      - uses: actions/setup-node@v4
+        if: env.WORK == 'true'
+        with:
+          node-version: 22
+      - name: Write the check results to DEV
+        if: env.WORK == 'true'
+        run: |
+          npm install --global @salesforce/cli@2 >/dev/null
+          bash scripts/sf-login.sh
+          lvl() { [[ "$1" == success ]] && echo success || echo error; }
+          case "$BASE" in qa) ENV=QA;; uat) ENV=UAT;; main) ENV=Production;; esac
+          python3 scripts/sfapi.py event "$HEAD" pr-checks.yml "$(lvl $R_NAME)" "branch-name: $HEAD matches the convention ($R_NAME)"
+          python3 scripts/sfapi.py event "$HEAD" pr-checks.yml "$(lvl $R_TARGET)" "target-branch: $(echo "$HEAD" | cut -d/ -f1-2)/* → $BASE allowed ($R_TARGET)"
+          python3 scripts/sfapi.py event "$HEAD" pr-checks.yml "$(lvl $R_VALIDATE)" "validate: check-only deploy to $ENV + RunLocalTests ($R_VALIDATE)"
+          python3 scripts/sfapi.py update "$HEAD" "Checks_Summary__c=branch-name=$R_NAME;target-branch=$R_TARGET;validate=$R_VALIDATE"

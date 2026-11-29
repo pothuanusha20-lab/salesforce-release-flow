@@ -4,3 +4,4 @@ node_modules/
 *.auth
 changed/
 *.json.out
+__pycache__/
