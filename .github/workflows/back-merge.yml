@@ -1,0 +1,43 @@
+# After a fix lands in uat (or main), open a back-merge PR into the branch before it
+# (uat -> qa, main -> uat), so the fix is not lost in the next release. A human approves it.
+# Runs only after deploy.yml succeeds for that push.
+name: back-merge
+
+on:
+  workflow_run:
+    workflows: [deploy]
+    types: [completed]
+    branches: [uat, main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  back-merge:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    env:
+      FROM_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      GH_TOKEN: ${{ secrets.BOT_TOKEN }}   # bot token so pr-checks runs on the new PR
+      SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Open back-merge PR if the lower branch is missing commits
+        id: bm
+        run: |
+          case "$FROM_BRANCH" in uat) TO=qa;; main) TO=uat;; *) exit 0;; esac
+          git fetch origin "$TO" "$FROM_BRANCH"
+          if [[ -z "$(git log --oneline "origin/$TO..origin/$FROM_BRANCH")" ]]; then
+            echo "$TO already contains everything in $FROM_BRANCH"; exit 0
+          fi
+          EXISTING=$(gh pr list --base "$TO" --head "$FROM_BRANCH" --state open --json url --jq '.[0].url // ""')
+          if [[ -n "$EXISTING" ]]; then echo "Back-merge PR already open: $EXISTING"; echo "url=$EXISTING" >> "$GITHUB_OUTPUT"; exit 0; fi
+          URL=$(gh pr create --base "$TO" --head "$FROM_BRANCH" \
+            --title "Back-merge $FROM_BRANCH into $TO" \
+            --body "Opened automatically after a merge into \`$FROM_BRANCH\`, so these changes are not lost in the next \`$TO\` release. Review and approve like any PR.")
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "Opened $URL"

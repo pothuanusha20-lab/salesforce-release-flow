@@ -1,0 +1,60 @@
+# Started by Agentforce (Flow "DA - Sync My DEV Org") before the developer starts building.
+# Deploys the target environment's branch (qa, uat or main) into the developer's DEV org,
+# so DEV holds the latest components of the environment the work is for.
+name: sync-dev
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Branch to copy into DEV (qa, uat or main)
+        required: true
+      branch:
+        description: The developer's work branch (for status write-back)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-org
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ inputs.target }}
+      BRANCH: ${{ inputs.branch }}
+      SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+    steps:
+      - name: Check inputs
+        run: |
+          [[ "$TARGET" =~ ^(qa|uat|main)$ ]] || { echo "::error::target must be qa, uat or main"; exit 1; }
+          [[ "$GITHUB_REF_NAME" == "$TARGET" ]] || { echo "::error::Run this workflow on the $TARGET branch"; exit 1; }
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli@2
+
+      - name: Log in to DEV
+        run: bash scripts/sf-login.sh
+
+      - name: Deploy the target branch into DEV
+        run: |
+          sf project deploy start --source-dir force-app --target-org dev --wait 30 --json > sync.json \
+            || { bash scripts/deploy-errors.sh sync.json > errors.txt; exit 1; }
+
+      - name: Report success
+        if: success()
+        run: bash scripts/report-status.sh "$BRANCH" "DEV Synced" "" "Synced_At__c=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Report failure
+        if: failure()
+        run: bash scripts/report-status.sh "$BRANCH" "Sync Failed" errors.txt || true

@@ -1,0 +1,100 @@
+# Started by Agentforce (Flow "DA - Create PR") on the developer's work branch.
+# Retrieves the chosen components from DEV, commits them, pushes, and opens a PR back into
+# the branch the work branch was created from (the <target> part of its name).
+name: retrieve-commit
+
+on:
+  workflow_dispatch:
+    inputs:
+      metadata:
+        description: Comma-separated Type:Name list, e.g. CustomField:Account.Discount_Percent__c
+        required: true
+      title:
+        description: PR title
+        required: true
+      requester:
+        description: Salesforce username of the developer
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: commit-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BRANCH: ${{ github.ref_name }}
+      METADATA: ${{ inputs.metadata }}
+      TITLE: ${{ inputs.title }}
+      REQUESTER: ${{ inputs.requester }}
+      SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+      GH_TOKEN: ${{ secrets.BOT_TOKEN }}   # bot token, NOT GITHUB_TOKEN: PRs opened with GITHUB_TOKEN do not trigger pr-checks
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.BOT_TOKEN }}
+
+      - name: Check branch name and inputs
+        run: |
+          TARGET=$(echo "$BRANCH" | cut -d/ -f2)
+          bash scripts/branch-rules.sh "$BRANCH" "$TARGET"
+          echo "TARGET=$TARGET" >> "$GITHUB_ENV"
+          [[ "$METADATA" =~ ^[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+(,[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+)*$ ]] \
+            || { echo "::error::Bad metadata list"; exit 1; }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli@2
+
+      - name: Log in to DEV
+        run: bash scripts/sf-login.sh
+
+      - name: Retrieve from DEV
+        run: |
+          ARGS=()
+          IFS=',' read -ra ITEMS <<< "$METADATA"
+          for m in "${ITEMS[@]}"; do ARGS+=(--metadata "$m"); done
+          sf project retrieve start "${ARGS[@]}" --target-org dev --json > retrieve.json \
+            || { jq -r '.message // "Retrieve failed"' retrieve.json > errors.txt; exit 1; }
+
+      - name: Commit and push
+        id: commit
+        run: |
+          git config user.name "deployment-assistant[bot]"
+          git config user.email "deployment-assistant@users.noreply.github.com"
+          git add force-app
+          if git diff --cached --quiet; then echo "::error::No changes to commit"; echo "No changes found for the selected components" > errors.txt; exit 1; fi
+          git commit -m "$TITLE" -m "Requested by $REQUESTER via Agentforce"
+          git push origin "HEAD:$BRANCH"
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Open the pull request into the target branch
+        id: pr
+        run: |
+          BODY=$(printf 'Requested by %s via the Agentforce Deployment Assistant.\n\n**Components**\n%s\n\nMerging into `%s` deploys automatically to that environment.' \
+            "$REQUESTER" "$(echo "$METADATA" | tr ',' '\n' | sed 's/^/- `/; s/$/`/')" "$TARGET")
+          URL=$(gh pr create --base "$TARGET" --head "$BRANCH" --title "$TITLE" --body "$BODY")
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "number=${URL##*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Report success
+        if: success()
+        run: |
+          bash scripts/report-status.sh "$BRANCH" "PR Open" "" \
+            "PR_Number__c=${{ steps.pr.outputs.number }}" \
+            "PR_URL__c='${{ steps.pr.outputs.url }}'" \
+            "Commit_SHA__c='${{ steps.commit.outputs.sha }}'" \
+            "Committed_At__c=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Report failure
+        if: failure()
+        run: bash scripts/report-status.sh "$BRANCH" "Commit Failed" errors.txt || true

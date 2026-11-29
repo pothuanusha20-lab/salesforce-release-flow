@@ -1,0 +1,82 @@
+# Merge = deploy. Every push to qa, uat or main (only possible through an approved PR,
+# because of branch protection) deploys the delta of that push to the matching org.
+# main deploys to Production and waits for the "production" environment's required reviewers.
+name: deploy
+
+on:
+  push:
+    branches: [qa, uat, main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: ${{ github.ref_name == 'main' && 'production' || github.ref_name }}
+    concurrency:
+      group: org-${{ github.ref_name }}
+      cancel-in-progress: false
+    env:
+      ENV_BRANCH: ${{ github.ref_name }}
+      BEFORE: ${{ github.event.before }}
+      AFTER: ${{ github.sha }}
+      GH_TOKEN: ${{ github.token }}
+      SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+      SF_QA_AUTH_URL: ${{ secrets.SF_QA_AUTH_URL }}
+      SF_UAT_AUTH_URL: ${{ secrets.SF_UAT_AUTH_URL }}
+      SF_PROD_AUTH_URL: ${{ secrets.SF_PROD_AUTH_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Salesforce CLI and plugins
+        run: |
+          npm install --global @salesforce/cli@2
+          echo y | sf plugins install sfdx-git-delta
+
+      - name: Log in
+        run: bash scripts/sf-login.sh
+
+      - name: Find the merged PR and its work branch
+        run: |
+          case "$ENV_BRANCH" in qa) ORG=qa;; uat) ORG=uat;; main) ORG=prod;; esac
+          echo "ORG=$ORG" >> "$GITHUB_ENV"
+          HEADREF=$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base "$ENV_BRANCH" \
+            --search "$AFTER" --json headRefName --jq '.[0].headRefName // ""')
+          echo "HEADREF=$HEADREF" >> "$GITHUB_ENV"
+          echo "Deploying $AFTER to $ORG (from ${HEADREF:-direct push})"
+
+      - name: Build delta for this push
+        run: |
+          mkdir -p changed
+          FROM="$BEFORE"
+          if [[ "$FROM" =~ ^0+$ ]]; then FROM=$(git rev-list --max-parents=0 HEAD | tail -1); fi
+          sf sgd source delta --from "$FROM" --to "$AFTER" --output-dir changed --source-dir force-app
+          cat changed/package/package.xml
+
+      - name: Deploy with tests
+        run: |
+          if ! grep -q "<types>" changed/package/package.xml; then echo "Nothing to deploy"; exit 0; fi
+          EXTRA=()
+          if grep -q "<types>" changed/destructiveChanges/destructiveChanges.xml 2>/dev/null; then
+            EXTRA+=(--post-destructive-changes changed/destructiveChanges/destructiveChanges.xml)
+          fi
+          sf project deploy start --manifest changed/package/package.xml "${EXTRA[@]}" \
+            --target-org "$ORG" --test-level RunLocalTests --wait 40 --json > deploy.json \
+            || { bash scripts/deploy-errors.sh deploy.json > errors.txt; exit 1; }
+
+      - name: Report success
+        if: success()
+        run: bash scripts/report-status.sh "$HEADREF" "Deployed" "" "Deployed_At__c=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Report failure
+        if: failure()
+        run: bash scripts/report-status.sh "$HEADREF" "Deploy Failed" errors.txt || true

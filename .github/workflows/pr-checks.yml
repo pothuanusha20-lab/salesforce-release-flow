@@ -1,0 +1,97 @@
+# Runs on every PR into qa, uat or main. The three job names below are the REQUIRED
+# status checks in the branch protection rules: branch-name, target-branch, validate.
+name: pr-checks
+
+on:
+  pull_request:
+    branches: [qa, uat, main]
+
+permissions:
+  contents: read
+
+jobs:
+  branch-name:
+    runs-on: ubuntu-latest
+    env:
+      HEAD: ${{ github.head_ref }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Naming convention
+        run: |
+          case "$HEAD" in qa|uat|main) echo "Environment branch, naming check not applicable"; exit 0;; esac
+          RE='^(feature|bugfix|hotfix)/(qa|uat|main)/[a-z0-9]+(-[a-z0-9]+)*$'
+          [[ "$HEAD" =~ $RE ]] || { echo "::error::Branch '$HEAD' fails the naming convention <type>/<target>/<short-description>"; exit 1; }
+
+  target-branch:
+    runs-on: ubuntu-latest
+    env:
+      HEAD: ${{ github.head_ref }}
+      BASE: ${{ github.base_ref }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Head may merge into this base
+        run: |
+          OUT=$(bash scripts/branch-rules.sh "$HEAD" "$BASE") || { echo "::error::$OUT"; exit 1; }
+          echo "$OUT"
+
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: [branch-name, target-branch]
+    concurrency:
+      group: org-${{ github.base_ref }}
+      cancel-in-progress: false
+    env:
+      HEAD: ${{ github.head_ref }}
+      BASE: ${{ github.base_ref }}
+      SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+      SF_QA_AUTH_URL: ${{ secrets.SF_QA_AUTH_URL }}
+      SF_UAT_AUTH_URL: ${{ secrets.SF_UAT_AUTH_URL }}
+      SF_PROD_AUTH_URL: ${{ secrets.SF_PROD_AUTH_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Salesforce CLI and plugins
+        run: |
+          npm install --global @salesforce/cli@2
+          echo y | sf plugins install sfdx-git-delta
+
+      - name: Log in
+        run: bash scripts/sf-login.sh
+
+      - name: Map base branch to org alias
+        run: |
+          case "$BASE" in qa) ORG=qa;; uat) ORG=uat;; main) ORG=prod;; esac
+          echo "ORG=$ORG" >> "$GITHUB_ENV"
+
+      - name: Build delta package (only what this PR changes)
+        run: |
+          MB=$(git merge-base "origin/$BASE" HEAD)
+          mkdir -p changed
+          sf sgd source delta --from "$MB" --to HEAD --output-dir changed --source-dir force-app
+          cat changed/package/package.xml
+
+      - name: Check-only deploy with tests
+        run: |
+          if ! grep -q "<types>" changed/package/package.xml; then echo "Nothing to validate"; exit 0; fi
+          EXTRA=()
+          if grep -q "<types>" changed/destructiveChanges/destructiveChanges.xml 2>/dev/null; then
+            EXTRA+=(--post-destructive-changes changed/destructiveChanges/destructiveChanges.xml)
+          fi
+          sf project deploy validate --manifest changed/package/package.xml "${EXTRA[@]}" \
+            --target-org "$ORG" --test-level RunLocalTests --wait 30 --json > validate.json \
+            || { bash scripts/deploy-errors.sh validate.json > errors.txt; exit 1; }
+
+      - name: Report success
+        if: success()
+        run: bash scripts/report-status.sh "$HEAD" "Checks Passed"
+
+      - name: Report failure
+        if: failure()
+        run: bash scripts/report-status.sh "$HEAD" "Checks Failed" errors.txt || true

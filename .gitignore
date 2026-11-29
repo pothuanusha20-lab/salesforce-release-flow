@@ -1,0 +1,6 @@
+.sf/
+.sfdx/
+node_modules/
+*.auth
+changed/
+*.json.out
