@@ -1,7 +1,8 @@
 # Started by the DevOps Assistant screens (Flows "DA - Refresh My Changes" and "DA - Request Compare").
 #   mode=changes: line diff of the developer's changed components (DEV org) against their work branch,
 #                 written to Deployment_File__c for the My Changes tab (tick lines, then commit).
-#   mode=compare: side-by-side diff of two of qa, uat, main and the DEV org, for the Compare tab.
+#   mode=compare: the DEV org against qa, uat or main. The DEV versions are pushed to branch
+#                 dev-snapshot/<user>, so GitHub's compare view shows them side by side, like VS Code.
 name: diff
 
 on:
@@ -30,9 +31,13 @@ on:
         description: Compare key, left...right (compare mode)
         required: false
         default: ""
+      requester:
+        description: Salesforce username (names the dev-snapshot branch)
+        required: false
+        default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: diff-${{ inputs.key }}${{ inputs.branch }}
@@ -49,6 +54,7 @@ jobs:
       LEFT: ${{ inputs.left }}
       RIGHT: ${{ inputs.right }}
       KEY: ${{ inputs.key }}
+      REQUESTER: ${{ inputs.requester }}
       SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
     steps:
       - uses: actions/checkout@v4
@@ -68,7 +74,6 @@ jobs:
           else
             [[ "$LEFT" =~ ^(qa|uat|main|dev)$ && "$RIGHT" =~ ^(qa|uat|main|dev)$ && "$LEFT" != "$RIGHT" ]] \
               || { echo "::error::left and right must be two different values of qa, uat, main, dev"; exit 1; }
-            [[ "$KEY" == "$LEFT...$RIGHT" ]] || { echo "::error::key must be $LEFT...$RIGHT"; exit 1; }
           fi
 
       - uses: actions/setup-node@v4
@@ -92,20 +97,22 @@ jobs:
           python3 scripts/sfapi.py files-replace --branch "$BRANCH" --files files.json
           python3 scripts/sfapi.py event "$BRANCH" diff.yml success "My Changes ready: $(jq length files.json) changed file(s) against $TARGET"
 
-      - name: Compare
+      - name: Compare with the DEV org (snapshot branch for GitHub's side-by-side view)
         if: env.MODE == 'compare'
         run: |
+          [[ "$LEFT" == dev || "$RIGHT" == dev ]] || { echo "Branch compares use GitHub directly; nothing to build"; exit 0; }
+          OTHER=$([[ "$LEFT" == dev ]] && echo "$RIGHT" || echo "$LEFT")
+          SLUG=$(echo "${REQUESTER:-dev}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9\n' '-' | sed 's/-*$//')
           SNAP="$RUNNER_TEMP/snap"
-          side() { if [[ "$1" == dev ]]; then echo "dir:$SNAP"; else echo "ref:origin/$1"; fi; }
-          EXTRA=()
-          if [[ "$LEFT" == dev || "$RIGHT" == dev ]]; then
-            OTHER=$([[ "$LEFT" == dev ]] && echo "$RIGHT" || echo "$LEFT")
-            bash scripts/dev-snapshot.sh "$SNAP" --manifest-from-ref "origin/$OTHER" --members "$MEMBERS"
-            EXTRA+=(--include-identical)
-          fi
-          python3 scripts/da_diff.py build --left "$(side "$LEFT")" --right "$(side "$RIGHT")" \
-            --left-label "$LEFT" --right-label "$RIGHT" "${EXTRA[@]}" --out files.json
-          python3 scripts/sfapi.py files-replace --compare "$KEY" --left "$LEFT" --right "$RIGHT" --files files.json
+          bash scripts/dev-snapshot.sh "$SNAP" --manifest-from-ref "origin/$OTHER" --members "$MEMBERS"
+          git config user.name "deployment-assistant[bot]"
+          git config user.email "deployment-assistant@users.noreply.github.com"
+          git checkout -q -B "dev-snapshot/$SLUG" "origin/$OTHER"
+          cp -R "$SNAP/force-app/." force-app/
+          git add -A force-app
+          git commit -q --allow-empty -m "DEV org snapshot against $OTHER (for compare only, never merged)"
+          git push -q -f origin "dev-snapshot/$SLUG"
+          echo "Compare: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$OTHER...dev-snapshot/$SLUG?diff=split"
 
       - name: Report failure
         if: failure()
@@ -113,6 +120,4 @@ jobs:
           if [[ "$MODE" == changes ]]; then
             python3 scripts/sfapi.py diff-status --branch "$BRANCH" --status Failed || true
             python3 scripts/sfapi.py event "$BRANCH" diff.yml error "Could not build My Changes; see the run" || true
-          else
-            python3 scripts/sfapi.py diff-status --compare "$KEY" --status Failed --message "Compare failed; see the run" || true
           fi
