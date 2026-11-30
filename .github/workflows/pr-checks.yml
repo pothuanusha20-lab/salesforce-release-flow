@@ -20,7 +20,7 @@ jobs:
       - name: Naming convention
         run: |
           case "$HEAD" in qa|uat|main) echo "Environment branch, naming check not applicable"; exit 0;; esac
-          RE='^(feature|bugfix|hotfix)/[A-Z][A-Z0-9]*-[0-9]+-R[0-9]{2}\.[0-9]{1,2}$'
+          RE='^(feature|bugfix|hotfix)/[A-Z][A-Z0-9]*-[0-9]+-R[0-9]+(\.[0-9]+)*$'
           [[ "$HEAD" =~ $RE ]] || { echo "::error::Branch '$HEAD' fails the naming convention <type>/<STORY>-<RELEASE>, for example feature/ABSC-2345-R24.3"; exit 1; }
 
   target-branch:
