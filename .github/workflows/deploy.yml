@@ -47,20 +47,24 @@ jobs:
 
       - name: Find the merged PR and its work branch
         run: |
-          case "$ENV_BRANCH" in qa) ORG=qa;; uat) ORG=uat;; main) ORG=prod;; esac
+          case "$ENV_BRANCH" in qa) ORG=qa; ENV=QA;; uat) ORG=uat; ENV=UAT;; main) ORG=prod; ENV=Production;; esac
           echo "ORG=$ORG" >> "$GITHUB_ENV"
+          echo "ENV=$ENV" >> "$GITHUB_ENV"
           HEADREF=$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base "$ENV_BRANCH" \
             --search "$AFTER" --json headRefName --jq '.[0].headRefName // ""')
           echo "HEADREF=$HEADREF" >> "$GITHUB_ENV"
           echo "Deploying $AFTER to $ORG (from ${HEADREF:-direct push})"
+          python3 scripts/sfapi.py event "$HEADREF" deploy.yml info "Branch $ENV_BRANCH → environment $ENV" || true
 
       - name: Build delta for this push
         run: |
           mkdir -p changed
           FROM="$BEFORE"
           if [[ "$FROM" =~ ^0+$ ]]; then FROM=$(git rev-list --max-parents=0 HEAD | tail -1); fi
+          echo "FROM=$FROM" >> "$GITHUB_ENV"
           sf sgd source delta --from "$FROM" --to "$AFTER" --output-dir changed --source-dir force-app
           cat changed/package/package.xml
+          python3 scripts/sfapi.py event "$HEADREF" deploy.yml info "Delta from the merge commit" || true
 
       - name: Deploy with tests
         run: |
@@ -75,8 +79,17 @@ jobs:
 
       - name: Report success
         if: success()
-        run: bash scripts/report-status.sh "$HEADREF" "Deployed" "" "Deployed_At__c=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        run: |
+          bash scripts/report-status.sh "$HEADREF" "Deployed" "" "Deployed_At__c=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if [[ -n "$HEADREF" ]]; then
+            python3 scripts/deployed_summary.py changed "$FROM" > summary.json
+            python3 scripts/sfapi.py update "$HEADREF" "Deployed_Summary__c@=summary.json" PR_State__c=MERGED
+            python3 scripts/sfapi.py event "$HEADREF" deploy.yml success "sf project deploy start --target-org $ORG --test-level RunLocalTests"
+            python3 scripts/sfapi.py event "$HEADREF" deploy.yml success "Deployed to $ENV automatically after merge"
+          fi
 
       - name: Report failure
         if: failure()
-        run: bash scripts/report-status.sh "$HEADREF" "Deploy Failed" errors.txt || true
+        run: |
+          bash scripts/report-status.sh "$HEADREF" "Deploy Failed" errors.txt || true
+          python3 scripts/sfapi.py event "$HEADREF" deploy.yml error "Deploy to $ENV failed; see the errors" || true

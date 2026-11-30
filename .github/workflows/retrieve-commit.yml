@@ -1,6 +1,9 @@
 # Started by Agentforce (Flow "DA - Create PR") on the developer's work branch.
 # Retrieves the chosen components from DEV, commits them, pushes, and opens a PR back into
 # the branch the work branch was created from (the <target> part of its name).
+#   mode=components: whole components (spec v1).
+#   mode=lines:      only the lines ticked in the My Changes tab, applied on top of the branch, then
+#                    checked: every file valid XML, every new field it references included.
 name: retrieve-commit
 
 on:
@@ -15,6 +18,10 @@ on:
       requester:
         description: Salesforce username of the developer
         required: true
+      mode:
+        description: components or lines
+        required: false
+        default: components
 
 permissions:
   contents: write
@@ -32,8 +39,9 @@ jobs:
       METADATA: ${{ inputs.metadata }}
       TITLE: ${{ inputs.title }}
       REQUESTER: ${{ inputs.requester }}
+      MODE: ${{ inputs.mode || 'components' }}
       SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
-      GH_TOKEN: ${{ secrets.BOT_TOKEN }}   # bot token, NOT GITHUB_TOKEN: PRs opened with GITHUB_TOKEN do not trigger pr-checks
+      GH_TOKEN: ${{ secrets.BOT_TOKEN }}   # NOT GITHUB_TOKEN: PRs opened with GITHUB_TOKEN do not trigger pr-checks
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,11 +50,12 @@ jobs:
 
       - name: Check branch name and inputs
         run: |
-          TARGET=$(echo "$BRANCH" | cut -d/ -f2)
-          bash scripts/branch-rules.sh "$BRANCH" "$TARGET"
+          TARGET=$(bash scripts/target-of.sh "$BRANCH") || exit 1
+          EXPECTED_TARGET="$TARGET" bash scripts/branch-rules.sh "$BRANCH" "$TARGET"
           echo "TARGET=$TARGET" >> "$GITHUB_ENV"
           [[ "$METADATA" =~ ^[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+(,[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+)*$ ]] \
             || { echo "::error::Bad metadata list"; exit 1; }
+          [[ "$MODE" =~ ^(components|lines)$ ]] || { echo "::error::mode must be components or lines"; exit 1; }
 
       - uses: actions/setup-node@v4
         with:
@@ -60,41 +69,76 @@ jobs:
 
       - name: Retrieve from DEV
         run: |
-          ARGS=()
-          IFS=',' read -ra ITEMS <<< "$METADATA"
-          for m in "${ITEMS[@]}"; do ARGS+=(--metadata "$m"); done
-          sf project retrieve start "${ARGS[@]}" --target-org dev --json > retrieve.json \
-            || { jq -r '.message // "Retrieve failed"' retrieve.json > errors.txt; exit 1; }
+          if [[ "$MODE" == lines ]]; then
+            bash scripts/dev-snapshot.sh "$RUNNER_TEMP/snap" --members "$METADATA" > retrieve.log 2>&1 \
+              || { tail -5 retrieve.log > errors.txt; exit 1; }
+          else
+            ARGS=()
+            IFS=',' read -ra ITEMS <<< "$METADATA"
+            for m in "${ITEMS[@]}"; do ARGS+=(--metadata "$m"); done
+            sf project retrieve start "${ARGS[@]}" --target-org dev --json > retrieve.json \
+              || { jq -r '.message // "Retrieve failed"' retrieve.json > errors.txt; exit 1; }
+          fi
+          python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml success "Retrieve the changed files from DEV"
+
+      - name: Apply the selected lines
+        if: env.MODE == 'lines'
+        run: |
+          python3 scripts/sfapi.py selections "$BRANCH" > selections.json
+          [[ "$(jq length selections.json)" != "0" ]] || { echo "No lines are ticked in My Changes" > errors.txt; exit 1; }
+          python3 scripts/da_diff.py apply --sel selections.json --snap "$RUNNER_TEMP/snap" --written written.txt 2> errors.txt
+          N=$(jq '[.[].selected | length] | add' selections.json)
+          python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml success "Apply $N selected lines to $(jq length selections.json) files on top of $TARGET"
+
+      - name: "Check: XML valid, referenced fields included"
+        if: env.MODE == 'lines'
+        run: |
+          python3 scripts/da_diff.py validate --paths written.txt --target "$TARGET" --snap "$RUNNER_TEMP/snap" > check.txt \
+            || { cp check.txt errors.txt; exit 1; }
+          python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml success "Check: XML valid, referenced fields included"
 
       - name: Commit and push
         id: commit
         run: |
           git config user.name "deployment-assistant[bot]"
           git config user.email "deployment-assistant@users.noreply.github.com"
-          git add force-app
+          git add -A force-app
           if git diff --cached --quiet; then echo "::error::No changes to commit"; echo "No changes found for the selected components" > errors.txt; exit 1; fi
+          git diff --cached --numstat -- force-app > numstat.txt
           git commit -m "$TITLE" -m "Requested by $REQUESTER via Agentforce"
           git push origin "HEAD:$BRANCH"
-          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          SHA=$(git rev-parse --short HEAD)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml success "Commit $SHA pushed to $BRANCH"
 
       - name: Open the pull request into the target branch
         id: pr
         run: |
-          BODY=$(printf 'Requested by %s via the Agentforce Deployment Assistant.\n\n**Components**\n%s\n\nMerging into `%s` deploys automatically to that environment.' \
-            "$REQUESTER" "$(echo "$METADATA" | tr ',' '\n' | sed 's/^/- `/; s/$/`/')" "$TARGET")
-          URL=$(gh pr create --base "$TARGET" --head "$BRANCH" --title "$TITLE" --body "$BODY")
+          INCLUDED=$(awk -F'\t' '{n=split($3,p,"/"); f=p[n]; sub(/-meta\.xml$/,"",f); sub(/\.[a-zA-Z]+$/,"",f); printf "- `%s` +%s −%s\n", f, $1, $2}' numstat.txt)
+          LEFT=$(python3 scripts/sfapi.py leftover "$BRANCH" "$MODE")
+          BODY=$(printf 'Branch `%s` was created from `%s`. Requested by %s via the Agentforce Deployment Assistant.\n\n**Included**\n%s\n\n**Left in DEV**\n%s\n\nMerging into `%s` deploys automatically to that environment.' \
+            "$BRANCH" "$TARGET" "$REQUESTER" "$INCLUDED" "${LEFT:-nothing}" "$TARGET")
+          EXISTING=$(gh pr list --head "$BRANCH" --base "$TARGET" --state open --json url --jq '.[0].url // ""')
+          if [[ -n "$EXISTING" ]]; then URL="$EXISTING"; else URL=$(gh pr create --base "$TARGET" --head "$BRANCH" --title "$TITLE" --body "$BODY"); fi
           echo "url=$URL" >> "$GITHUB_OUTPUT"
           echo "number=${URL##*/}" >> "$GITHUB_OUTPUT"
+          python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml success "PR #${URL##*/} opened: $BRANCH → $TARGET (gh pr create --base $TARGET)"
 
       - name: Report success
         if: success()
         run: |
+          # the committed diff is the input of the AI pre-review (Flow "DA - AI Pre-Review" runs on PR Open)
+          git show --format= --patch HEAD -- force-app | head -c 60000 > commit-diff.txt
+          python3 scripts/sfapi.py update "$BRANCH" "Commit_Diff__c@=commit-diff.txt"
           bash scripts/report-status.sh "$BRANCH" "PR Open" "" \
             "PR_Number__c=${{ steps.pr.outputs.number }}" \
             "PR_URL__c='${{ steps.pr.outputs.url }}'" \
             "Commit_SHA__c='${{ steps.commit.outputs.sha }}'" \
             "Committed_At__c=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          python3 scripts/sfapi.py update "$BRANCH" "PR_Title__c=$TITLE" PR_State__c=OPEN Review_Decision__c=REVIEW_REQUIRED "Commit_Mode__c=$MODE"
 
       - name: Report failure
         if: failure()
-        run: bash scripts/report-status.sh "$BRANCH" "Commit Failed" errors.txt || true
+        run: |
+          bash scripts/report-status.sh "$BRANCH" "Commit Failed" errors.txt || true
+          python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml error "$(head -c 240 errors.txt 2>/dev/null || echo 'Commit failed; see the run')" || true
