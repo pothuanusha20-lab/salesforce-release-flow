@@ -87,7 +87,7 @@ jobs:
           python3 scripts/sfapi.py event "$BRANCH" diff.yml info "Reading your changed components from the DEV org"
           SNAP="$RUNNER_TEMP/snap"
           if [[ -n "$MEMBERS" ]]; then bash scripts/dev-snapshot.sh "$SNAP" --members "$MEMBERS"; else mkdir -p "$SNAP/force-app"; fi
-          python3 scripts/da_diff.py build --left ref:HEAD --right "dir:$SNAP" --paths-from-right \
+          python3 scripts/da_diff.py build --left ref:HEAD --right "dir:$SNAP" --paths-from-right --members "$MEMBERS" \
             --left-label "$TARGET" --right-label "dev" --out files.json
           python3 scripts/sfapi.py files-replace --branch "$BRANCH" --files files.json
           python3 scripts/sfapi.py event "$BRANCH" diff.yml success "My Changes ready: $(jq length files.json) changed file(s) against $TARGET"
