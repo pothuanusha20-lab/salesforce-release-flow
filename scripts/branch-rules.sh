@@ -15,11 +15,11 @@ case "$HEAD>$BASE" in
 esac
 
 # <type>/<STORY>-<RELEASE>, for example feature/ABSC-2345-R24.3
-RE='^(feature|bugfix|hotfix)/[A-Z][A-Z0-9]*-[0-9]+-R[0-9]{2}\.[0-9]{1,2}$'
+RE='^(feature|bugfix|hotfix)/[A-Z][A-Z0-9]*-[0-9]+-R[0-9]+(\.[0-9]+)*$'
 if [[ ! "$HEAD" =~ $RE ]]; then
   echo "Branch name '$HEAD' fails the naming convention."
   echo "Use <type>/<STORY>-<RELEASE>: type feature|bugfix|hotfix, story number in capitals like ABSC-2345,"
-  echo "sprint release like R24.3. Example: feature/ABSC-2345-R24.3"
+  echo "release like R1, R1.1 or R24.3. Example: feature/ABSC-2345-R24.3"
   exit 1
 fi
 TYPE="${BASH_REMATCH[1]}"
