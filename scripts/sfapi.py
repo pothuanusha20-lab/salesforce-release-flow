@@ -157,13 +157,16 @@ def cmd_files_replace(a):
         rid = request_id(sf, a.branch)
         if not rid:
             raise SystemExit(f"No request record for {a.branch}")
+        old_parts = sf.query(f"SELECT Id FROM Deployment_Part__c WHERE Request__c = {q(rid)}")
+        sf.delete([r["Id"] for r in old_parts])
         old = sf.query(f"SELECT Id FROM Deployment_File__c WHERE Request__c = {q(rid)} AND Compare__c = null")
         sf.delete([r["Id"] for r in old])
         for f in files:
             f["Request__c"] = rid
             f["Selected__c"] = "[]"
             f["Selected_Count__c"] = 0
-        sf.create("Deployment_File__c", files)
+        file_ids = sf.create("Deployment_File__c", files)
+        sf.create("Deployment_Part__c", build_parts(rid, files, file_ids))
         sf.update("Deployment_Request__c", rid, {"Diff_Status__c": "Ready", "Diff_Updated_At__c": now(),
                                                  "Selection_Status__c": None, "Selection_Problems__c": None,
                                                  "Selected_Lines__c": 0})
@@ -185,6 +188,26 @@ def cmd_files_replace(a):
     print(f"stored {len(files)} file(s)")
 
 
+def build_parts(rid, files, file_ids):
+    """One Deployment_Part__c per XML block, numbered 1..n across files; Needs__c = parts with new fields it uses."""
+    parts, field_part = [], {}
+    for f, fid in zip(files, file_ids):
+        d = json.loads(f["Diff_JSON__c"])
+        for b in d.get("blocks", []):
+            n = len(parts) + 1
+            whole = b["label"] in ("Whole new file", "Delete the file")
+            if whole and d.get("field"):
+                field_part[d["field"]] = n
+            parts.append({"Request__c": rid, "File__c": fid, "Number__c": n, "Label__c": b["label"][:255],
+                          "Short_Name__c": f["Short_Name__c"], "Member__c": f["Member__c"],
+                          "Field__c": d.get("field") if whole else None, "Lines__c": len(b["ids"]),
+                          "Line_Ids__c": json.dumps(b["ids"]), "Selected__c": False, "_missing": b.get("missing", [])})
+    for p in parts:
+        needs = sorted({field_part[m] for m in p.pop("_missing") if m in field_part})
+        p["Needs__c"] = ",".join(str(n) for n in needs) or None
+    return parts
+
+
 def cmd_diff_status(a):
     sf = SF()
     if a.branch:
@@ -199,17 +222,22 @@ def cmd_diff_status(a):
 
 
 def cmd_selections(a):
+    """Ticked lines per file, from the parts the developer selected (Deployment_Part__c.Selected__c)."""
     sf = SF()
     rid = request_id(sf, a.branch)
     if not rid:
         raise SystemExit(f"No request record for {a.branch}")
-    recs = sf.query("SELECT Path__c, Member__c, Selected__c, Diff_JSON__c FROM Deployment_File__c "
-                    f"WHERE Request__c = {q(rid)} AND Compare__c = null AND Selected_Count__c > 0")
+    by_file = {}
+    for p in sf.query("SELECT File__c, Line_Ids__c FROM Deployment_Part__c "
+                      f"WHERE Request__c = {q(rid)} AND Selected__c = true"):
+        by_file.setdefault(p["File__c"], set()).update(json.loads(p["Line_Ids__c"] or "[]"))
     out = []
-    for r in recs:
-        d = json.loads(r["Diff_JSON__c"])
-        out.append({"path": r["Path__c"], "member": r["Member__c"], "selected": json.loads(r["Selected__c"] or "[]"),
-                    "hl": d["hl"], "hr": d["hr"]})
+    if by_file:
+        ids = ",".join(q(i) for i in by_file)
+        for r in sf.query(f"SELECT Id, Path__c, Member__c, Diff_JSON__c FROM Deployment_File__c WHERE Id IN ({ids})"):
+            d = json.loads(r["Diff_JSON__c"])
+            out.append({"path": r["Path__c"], "member": r["Member__c"], "selected": sorted(by_file[r["Id"]]),
+                        "hl": d["hl"], "hr": d["hr"]})
     json.dump(out, sys.stdout)
 
 
@@ -220,11 +248,9 @@ def cmd_leftover(a):
     if not rid:
         return
     if a.mode == "lines":
-        for r in sf.query("SELECT Short_Name__c, Added__c, Removed__c, Selected_Count__c FROM Deployment_File__c "
-                          f"WHERE Request__c = {q(rid)} AND Compare__c = null ORDER BY Sort__c"):
-            rest = int((r["Added__c"] or 0) + (r["Removed__c"] or 0) - (r["Selected_Count__c"] or 0))
-            if rest > 0:
-                print(f"- `{r['Short_Name__c']}` ({rest} lines)")
+        for p in sf.query("SELECT Number__c, Short_Name__c, Label__c, Lines__c FROM Deployment_Part__c "
+                          f"WHERE Request__c = {q(rid)} AND Selected__c = false ORDER BY Number__c"):
+            print(f"- part {int(p['Number__c'])}: `{p['Short_Name__c']}` {p['Label__c']} ({int(p['Lines__c'] or 0)} lines)")
     else:
         for r in sf.query("SELECT Member__c FROM Deployment_Component__c "
                           f"WHERE Request__c = {q(rid)} AND Included__c = false ORDER BY Name"):
