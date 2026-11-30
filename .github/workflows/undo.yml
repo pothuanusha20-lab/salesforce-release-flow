@@ -1,0 +1,110 @@
+# Started by Agentforce (Flow "DA - Undo Commit") on the developer's work branch.
+# Takes changes back out of the branch, and so out of its open PR. Nothing is force-pushed: history stays.
+#   mode=last:    reverts the last commit on the branch (git revert).
+#   mode=members: puts the given components back to their version on the target branch
+#                 (or removes them when the target branch doesn't have them).
+# The developer's DEV org keeps the changes; the components show up again as "left out".
+name: undo
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: last or members
+        required: true
+      members:
+        description: Comma-separated Type:Name list (mode members)
+        required: false
+        default: ""
+      requester:
+        description: Salesforce username of the developer
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: commit-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  undo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BRANCH: ${{ github.ref_name }}
+      MODE: ${{ inputs.mode }}
+      MEMBERS: ${{ inputs.members }}
+      REQUESTER: ${{ inputs.requester }}
+      SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+      GH_TOKEN: ${{ secrets.BOT_TOKEN }}   # pushes with BOT_TOKEN so pr-checks run again
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.BOT_TOKEN }}
+
+      - name: Check inputs
+        run: |
+          TARGET=$(bash scripts/target-of.sh "$BRANCH") || exit 1
+          EXPECTED_TARGET="$TARGET" bash scripts/branch-rules.sh "$BRANCH" "$TARGET"
+          echo "TARGET=$TARGET" >> "$GITHUB_ENV"
+          [[ "$MODE" =~ ^(last|members)$ ]] || { echo "::error::mode must be last or members"; exit 1; }
+          if [[ "$MODE" == members ]]; then
+            [[ "$MEMBERS" =~ ^[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+(,[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+)*$ ]] \
+              || { echo "::error::Bad members list"; exit 1; }
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli@2
+
+      - name: Log in to DEV
+        run: bash scripts/sf-login.sh
+
+      - name: Take the changes out
+        run: |
+          git config user.name "deployment-assistant[bot]"
+          git config user.email "deployment-assistant@users.noreply.github.com"
+          if [[ "$MODE" == last ]]; then
+            SHA=$(git log --no-merges -1 --format=%H "origin/$TARGET..HEAD")
+            [[ -n "$SHA" ]] || { echo "There is no commit of yours on $BRANCH to undo" > errors.txt; exit 1; }
+            git show --name-only --format= "$SHA" -- force-app > paths.txt
+            git revert --no-edit "$SHA" > revert.log 2>&1 \
+              || { echo "Undoing commit ${SHA:0:7} conflicts with later changes on $BRANCH" > errors.txt; exit 1; }
+            git commit --amend -q -m "Undo: revert ${SHA:0:7} (requested by $REQUESTER via Agentforce)"
+            WHAT="commit ${SHA:0:7}"
+          else
+            python3 scripts/undo_paths.py "$TARGET" "$MEMBERS" > paths.txt
+            [[ -s paths.txt ]] || { echo "None of $MEMBERS is changed on $BRANCH" > errors.txt; exit 1; }
+            while IFS= read -r p; do
+              if git cat-file -e "origin/$TARGET:$p" 2>/dev/null; then git checkout "origin/$TARGET" -- "$p"; else git rm -q -- "$p"; fi
+            done < paths.txt
+            git commit -q -m "Undo: take $MEMBERS out of this PR (requested by $REQUESTER via Agentforce)"
+            WHAT="$MEMBERS"
+          fi
+          git push -q origin "HEAD:$BRANCH"
+          REMOVED=$(python3 -c 'import sys; sys.path.insert(0,"scripts"); from da_diff import member_of; print(",".join(sorted({member_of(l.strip())[0] for l in open("paths.txt") if l.strip()})))')
+          echo "REMOVED=$REMOVED" >> "$GITHUB_ENV"
+          echo "WHAT=$WHAT" >> "$GITHUB_ENV"
+
+      - name: Report success
+        if: success()
+        run: |
+          python3 scripts/sfapi.py exclude "$BRANCH" "$REMOVED"
+          git diff "origin/$TARGET...HEAD" -- force-app | head -c 60000 > commit-diff.txt
+          PR=$(gh pr list --head "$BRANCH" --base "$TARGET" --state open --json number --jq '.[0].number // ""')
+          STATUS=$([[ -n "$PR" ]] && echo "PR Open" || echo "Branch Created")
+          bash scripts/report-status.sh "$BRANCH" "$STATUS" "" "Committed_At__c=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          python3 scripts/sfapi.py update "$BRANCH" "Commit_Diff__c@=commit-diff.txt"
+          python3 scripts/sfapi.py event "$BRANCH" undo.yml success "Undone: $WHAT taken out of $BRANCH${PR:+ (PR #$PR updates)}; your DEV org keeps the change"
+
+      - name: Report failure
+        if: failure()
+        run: |
+          [[ -s errors.txt ]] || echo "Undo failed; see the run" > errors.txt
+          bash scripts/report-status.sh "$BRANCH" "Commit Failed" errors.txt || true
+          python3 scripts/sfapi.py event "$BRANCH" undo.yml error "$(head -c 200 errors.txt)" || true
