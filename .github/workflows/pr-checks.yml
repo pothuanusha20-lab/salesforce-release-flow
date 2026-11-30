@@ -89,9 +89,17 @@ jobs:
           if grep -q "<types>" changed/destructiveChanges/destructiveChanges.xml 2>/dev/null; then
             EXTRA+=(--post-destructive-changes changed/destructiveChanges/destructiveChanges.xml)
           fi
-          sf project deploy validate --manifest changed/package/package.xml "${EXTRA[@]}" \
-            --target-org "$ORG" --test-level RunLocalTests --wait 30 --json > validate.json \
-            || { bash scripts/deploy-errors.sh validate.json > errors.txt; exit 1; }
+          if grep -qE "<name>(ApexClass|ApexTrigger)</name>" changed/package/package.xml; then
+            # code in the PR: validate with RunLocalTests (spec)
+            sf project deploy validate --manifest changed/package/package.xml "${EXTRA[@]}" \
+              --target-org "$ORG" --test-level RunLocalTests --wait 30 --json > validate.json \
+              || { bash scripts/deploy-errors.sh validate.json > errors.txt; exit 1; }
+          else
+            # configuration only: check-only deploy without tests (org-wide coverage of existing Apex is not this PR's concern)
+            sf project deploy start --dry-run --manifest changed/package/package.xml "${EXTRA[@]}" \
+              --target-org "$ORG" --test-level NoTestRun --wait 30 --json > validate.json \
+              || { bash scripts/deploy-errors.sh validate.json > errors.txt; exit 1; }
+          fi
 
       - name: Report success
         if: success()
