@@ -1,0 +1,118 @@
+# Started by the DevOps Assistant screens (Flows "DA - Refresh My Changes" and "DA - Request Compare").
+#   mode=changes: line diff of the developer's changed components (DEV org) against their work branch,
+#                 written to Deployment_File__c for the My Changes tab (tick lines, then commit).
+#   mode=compare: side-by-side diff of two of qa, uat, main and the DEV org, for the Compare tab.
+name: diff
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: changes or compare
+        required: true
+      branch:
+        description: Work branch (changes mode)
+        required: false
+        default: ""
+      members:
+        description: Comma-separated Type:Name list of the developer's changed components
+        required: false
+        default: ""
+      left:
+        description: qa, uat, main or dev (compare mode)
+        required: false
+        default: ""
+      right:
+        description: qa, uat, main or dev (compare mode)
+        required: false
+        default: ""
+      key:
+        description: Compare key, left...right (compare mode)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diff-${{ inputs.key }}${{ inputs.branch }}
+  cancel-in-progress: true
+
+jobs:
+  diff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MODE: ${{ inputs.mode }}
+      BRANCH: ${{ inputs.branch }}
+      MEMBERS: ${{ inputs.members }}
+      LEFT: ${{ inputs.left }}
+      RIGHT: ${{ inputs.right }}
+      KEY: ${{ inputs.key }}
+      SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check inputs
+        run: |
+          [[ "$MODE" =~ ^(changes|compare)$ ]] || { echo "::error::mode must be changes or compare"; exit 1; }
+          [[ -z "$MEMBERS" || "$MEMBERS" =~ ^[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+(,[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+)*$ ]] \
+            || { echo "::error::Bad members list"; exit 1; }
+          if [[ "$MODE" == changes ]]; then
+            TARGET=$(bash scripts/target-of.sh "$BRANCH") || exit 1
+            EXPECTED_TARGET="$TARGET" bash scripts/branch-rules.sh "$BRANCH" "$TARGET"
+            [[ "$GITHUB_REF_NAME" == "$BRANCH" ]] || { echo "::error::Run changes mode on the work branch"; exit 1; }
+            echo "TARGET=$TARGET" >> "$GITHUB_ENV"
+          else
+            [[ "$LEFT" =~ ^(qa|uat|main|dev)$ && "$RIGHT" =~ ^(qa|uat|main|dev)$ && "$LEFT" != "$RIGHT" ]] \
+              || { echo "::error::left and right must be two different values of qa, uat, main, dev"; exit 1; }
+            [[ "$KEY" == "$LEFT...$RIGHT" ]] || { echo "::error::key must be $LEFT...$RIGHT"; exit 1; }
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli@2
+
+      - name: Log in to DEV
+        run: bash scripts/sf-login.sh
+
+      - name: My Changes (DEV org against the work branch)
+        if: env.MODE == 'changes'
+        run: |
+          python3 scripts/sfapi.py event "$BRANCH" diff.yml info "Reading your changed components from the DEV org"
+          SNAP="$RUNNER_TEMP/snap"
+          if [[ -n "$MEMBERS" ]]; then bash scripts/dev-snapshot.sh "$SNAP" --members "$MEMBERS"; else mkdir -p "$SNAP/force-app"; fi
+          python3 scripts/da_diff.py build --left ref:HEAD --right "dir:$SNAP" --paths-from-right \
+            --left-label "$TARGET" --right-label "dev" --out files.json
+          python3 scripts/sfapi.py files-replace --branch "$BRANCH" --files files.json
+          python3 scripts/sfapi.py event "$BRANCH" diff.yml success "My Changes ready: $(jq length files.json) changed file(s) against $TARGET"
+
+      - name: Compare
+        if: env.MODE == 'compare'
+        run: |
+          SNAP="$RUNNER_TEMP/snap"
+          side() { if [[ "$1" == dev ]]; then echo "dir:$SNAP"; else echo "ref:origin/$1"; fi; }
+          EXTRA=()
+          if [[ "$LEFT" == dev || "$RIGHT" == dev ]]; then
+            OTHER=$([[ "$LEFT" == dev ]] && echo "$RIGHT" || echo "$LEFT")
+            bash scripts/dev-snapshot.sh "$SNAP" --manifest-from-ref "origin/$OTHER" --members "$MEMBERS"
+            EXTRA+=(--include-identical)
+          fi
+          python3 scripts/da_diff.py build --left "$(side "$LEFT")" --right "$(side "$RIGHT")" \
+            --left-label "$LEFT" --right-label "$RIGHT" "${EXTRA[@]}" --out files.json
+          python3 scripts/sfapi.py files-replace --compare "$KEY" --left "$LEFT" --right "$RIGHT" --files files.json
+
+      - name: Report failure
+        if: failure()
+        run: |
+          if [[ "$MODE" == changes ]]; then
+            python3 scripts/sfapi.py diff-status --branch "$BRANCH" --status Failed || true
+            python3 scripts/sfapi.py event "$BRANCH" diff.yml error "Could not build My Changes; see the run" || true
+          else
+            python3 scripts/sfapi.py diff-status --compare "$KEY" --status Failed --message "Compare failed; see the run" || true
+          fi
