@@ -2,7 +2,7 @@
 # Retrieves the chosen components from DEV, commits them, pushes, and opens a PR back into
 # the branch the work branch was created from (the <target> part of its name).
 #   mode=components: whole components (spec v1).
-#   mode=lines:      only the lines ticked in the My Changes tab, applied on top of the branch, then
+#   mode=lines:      only the lines sent from the My Changes tab (or parts picked in the chat), applied on top of the branch, then
 #                    checked: every file valid XML, every new field it references included.
 name: retrieve-commit
 
