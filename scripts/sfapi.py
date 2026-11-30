@@ -188,11 +188,25 @@ def cmd_files_replace(a):
     print(f"stored {len(files)} file(s)")
 
 
+def preview(ids, rows, max_lines=60, max_chars=3000):
+    """The part's lines like git diff: '+ ' added, '- ' removed, common indentation removed."""
+    lines = [(rows[i][0], rows[i][1]) for i in ids if i in rows]
+    if not lines:
+        return None
+    indent = min((len(t) - len(t.lstrip()) for _, t in lines if t.strip()), default=0)
+    out = [("+ " if k == "a" else "- ") + t[indent:] for k, t in lines[:max_lines]]
+    if len(lines) > max_lines:
+        out.append(f"... ({len(lines) - max_lines} more lines)")
+    text = "\n".join(out)
+    return text if len(text) <= max_chars else text[:max_chars] + "\n... (cut)"
+
+
 def build_parts(rid, files, file_ids):
     """One Deployment_Part__c per XML block, numbered 1..n across files; Needs__c = parts with new fields it uses."""
     parts, field_part = [], {}
     for f, fid in zip(files, file_ids):
         d = json.loads(f["Diff_JSON__c"])
+        rows = {r[3]: (r[0], r[4]) for h in d.get("hunks", []) for r in h["rows"] if r[3]}
         for b in d.get("blocks", []):
             n = len(parts) + 1
             whole = b["label"] in ("Whole new file", "Delete the file")
@@ -201,7 +215,8 @@ def build_parts(rid, files, file_ids):
             parts.append({"Request__c": rid, "File__c": fid, "Number__c": n, "Label__c": b["label"][:255],
                           "Short_Name__c": f["Short_Name__c"], "Member__c": f["Member__c"],
                           "Field__c": d.get("field") if whole else None, "Lines__c": len(b["ids"]),
-                          "Line_Ids__c": json.dumps(b["ids"]), "Selected__c": False, "_missing": b.get("missing", [])})
+                          "Line_Ids__c": json.dumps(b["ids"]), "Selected__c": False, "_missing": b.get("missing", []),
+                          "Preview__c": preview(b["ids"], rows)})
     for p in parts:
         needs = sorted({field_part[m] for m in p.pop("_missing") if m in field_part})
         p["Needs__c"] = ",".join(str(n) for n in needs) or None
