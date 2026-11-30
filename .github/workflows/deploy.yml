@@ -85,8 +85,8 @@ jobs:
         run: |
           bash scripts/report-status.sh "$HEADREF" "Deployed" "" "Deployed_At__c=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           if [[ -n "$HEADREF" ]]; then
-            python3 scripts/deployed_summary.py changed "$FROM" > summary.json
-            python3 scripts/sfapi.py update "$HEADREF" "Deployed_Summary__c@=summary.json" PR_State__c=MERGED
+            python3 scripts/deployed_summary.py changed "$FROM" > summary.txt
+            python3 scripts/sfapi.py update "$HEADREF" "Deployed_Summary__c@=summary.txt" PR_State__c=MERGED
             python3 scripts/sfapi.py event "$HEADREF" deploy.yml success "sf project deploy start --target-org $ORG --test-level ${TEST_LEVEL:-NoTestRun}"
             python3 scripts/sfapi.py event "$HEADREF" deploy.yml success "Deployed to $ENV automatically after merge"
           fi
