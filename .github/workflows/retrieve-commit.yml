@@ -50,8 +50,8 @@ jobs:
 
       - name: Check branch name and inputs
         run: |
-          TARGET=$(echo "$BRANCH" | cut -d/ -f2)
-          bash scripts/branch-rules.sh "$BRANCH" "$TARGET"
+          TARGET=$(bash scripts/target-of.sh "$BRANCH") || exit 1
+          EXPECTED_TARGET="$TARGET" bash scripts/branch-rules.sh "$BRANCH" "$TARGET"
           echo "TARGET=$TARGET" >> "$GITHUB_ENV"
           [[ "$METADATA" =~ ^[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+(,[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+)*$ ]] \
             || { echo "::error::Bad metadata list"; exit 1; }

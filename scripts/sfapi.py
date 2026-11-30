@@ -7,6 +7,7 @@
   diff-status --branch B | --compare KEY --status S [--message M]
   selections <branch>                              print the ticked lines of a request (JSON)
   leftover <branch> <components|lines>             markdown list of what stays in DEV
+  target <branch>                                  the environment branch a work branch came from
 
 Environment branches (qa, uat, main) have no request record: request commands exit quietly for them.
 """
@@ -230,6 +231,18 @@ def cmd_leftover(a):
             print(f"- `{r['Member__c']}`")
 
 
+def cmd_target(a):
+    """Prints the environment branch (qa, uat, main) a work branch was created from, or nothing."""
+    try:
+        sf = SF()
+        rid = request_id(sf, a.branch)
+        if rid:
+            recs = sf.query(f"SELECT Target_Branch__c FROM Deployment_Request__c WHERE Id = {q(rid)}")
+            print(recs[0]["Target_Branch__c"] or "")
+    except (SystemExit, Exception) as e:  # noqa: BLE001
+        print(f"::warning::Could not read the target of {a.branch}: {e}", file=sys.stderr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -252,6 +265,8 @@ def main():
     ds.add_argument("--message", default="")
     s = sub.add_parser("selections")
     s.add_argument("branch")
+    tg = sub.add_parser("target")
+    tg.add_argument("branch")
     lo = sub.add_parser("leftover")
     lo.add_argument("branch")
     lo.add_argument("mode")
@@ -264,7 +279,7 @@ def main():
             print(f"::warning::Could not write to the DEV org ({a.cmd}): {e}")
         return
     {"event": cmd_event, "update": cmd_update, "files-replace": cmd_files_replace, "diff-status": cmd_diff_status,
-     "selections": cmd_selections, "leftover": cmd_leftover}[a.cmd](a)
+     "selections": cmd_selections, "leftover": cmd_leftover, "target": cmd_target}[a.cmd](a)
 
 
 if __name__ == "__main__":

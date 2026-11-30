@@ -61,9 +61,10 @@ jobs:
           [[ -z "$MEMBERS" || "$MEMBERS" =~ ^[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+(,[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+)*$ ]] \
             || { echo "::error::Bad members list"; exit 1; }
           if [[ "$MODE" == changes ]]; then
-            bash scripts/branch-rules.sh "$BRANCH" "$(echo "$BRANCH" | cut -d/ -f2)"
+            TARGET=$(bash scripts/target-of.sh "$BRANCH") || exit 1
+            EXPECTED_TARGET="$TARGET" bash scripts/branch-rules.sh "$BRANCH" "$TARGET"
             [[ "$GITHUB_REF_NAME" == "$BRANCH" ]] || { echo "::error::Run changes mode on the work branch"; exit 1; }
-            echo "TARGET=$(echo "$BRANCH" | cut -d/ -f2)" >> "$GITHUB_ENV"
+            echo "TARGET=$TARGET" >> "$GITHUB_ENV"
           else
             [[ "$LEFT" =~ ^(qa|uat|main|dev)$ && "$RIGHT" =~ ^(qa|uat|main|dev)$ && "$LEFT" != "$RIGHT" ]] \
               || { echo "::error::left and right must be two different values of qa, uat, main, dev"; exit 1; }

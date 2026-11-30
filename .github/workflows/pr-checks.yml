@@ -20,19 +20,22 @@ jobs:
       - name: Naming convention
         run: |
           case "$HEAD" in qa|uat|main) echo "Environment branch, naming check not applicable"; exit 0;; esac
-          RE='^(feature|bugfix|hotfix)/(qa|uat|main)/[a-z0-9]+(-[a-z0-9]+)*$'
-          [[ "$HEAD" =~ $RE ]] || { echo "::error::Branch '$HEAD' fails the naming convention <type>/<target>/<short-description>"; exit 1; }
+          RE='^(feature|bugfix|hotfix)/[A-Z][A-Z0-9]*-[0-9]+-R[0-9]{2}\.[0-9]{1,2}$'
+          [[ "$HEAD" =~ $RE ]] || { echo "::error::Branch '$HEAD' fails the naming convention <type>/<STORY>-<RELEASE>, for example feature/ABSC-2345-R24.3"; exit 1; }
 
   target-branch:
     runs-on: ubuntu-latest
     env:
       HEAD: ${{ github.head_ref }}
       BASE: ${{ github.base_ref }}
+      SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
     steps:
       - uses: actions/checkout@v4
       - name: Head may merge into this base
         run: |
-          OUT=$(bash scripts/branch-rules.sh "$HEAD" "$BASE") || { echo "::error::$OUT"; exit 1; }
+          # the environment the branch was created from is stored on its Deployment Request in DEV
+          EXPECTED=$(python3 scripts/sfapi.py target "$HEAD" 2>/dev/null | tail -1)
+          OUT=$(EXPECTED_TARGET="$EXPECTED" bash scripts/branch-rules.sh "$HEAD" "$BASE") || { echo "::error::$OUT"; exit 1; }
           echo "$OUT"
 
   validate:
@@ -129,6 +132,6 @@ jobs:
           lvl() { [[ "$1" == success ]] && echo success || echo error; }
           case "$BASE" in qa) ENV=QA;; uat) ENV=UAT;; main) ENV=Production;; esac
           python3 scripts/sfapi.py event "$HEAD" pr-checks.yml "$(lvl $R_NAME)" "branch-name: $HEAD matches the convention ($R_NAME)"
-          python3 scripts/sfapi.py event "$HEAD" pr-checks.yml "$(lvl $R_TARGET)" "target-branch: $(echo "$HEAD" | cut -d/ -f1-2)/* → $BASE allowed ($R_TARGET)"
+          python3 scripts/sfapi.py event "$HEAD" pr-checks.yml "$(lvl $R_TARGET)" "target-branch: $HEAD → $BASE allowed ($R_TARGET)"
           python3 scripts/sfapi.py event "$HEAD" pr-checks.yml "$(lvl $R_VALIDATE)" "validate: check-only deploy to $ENV + RunLocalTests ($R_VALIDATE)"
           python3 scripts/sfapi.py update "$HEAD" "Checks_Summary__c=branch-name=$R_NAME;target-branch=$R_TARGET;validate=$R_VALIDATE"
