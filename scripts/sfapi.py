@@ -288,6 +288,26 @@ def cmd_target(a):
         print(f"::warning::Could not read the target of {a.branch}: {e}", file=sys.stderr)
 
 
+def cmd_exclude(a):
+    """Components taken out of the PR again (undo.yml): they count as left out, so the checklist offers them again."""
+    sf = SF()
+    rid = request_id(sf, a.branch)
+    if not rid:
+        print(f"No request record for {a.branch}")
+        return
+    members = [m.strip() for m in a.members.split(",") if m.strip()]
+    for m in members:
+        recs = sf.query(f"SELECT Id FROM Deployment_Component__c WHERE Request__c = {q(rid)} AND Member__c = {q(m)}")
+        if recs:
+            for r in recs:
+                sf.update("Deployment_Component__c", r["Id"], {"Included__c": False, "Resolved__c": False})
+        else:
+            dev = sf.query(f"SELECT Developer__c FROM Deployment_Request__c WHERE Id = {q(rid)}")[0]["Developer__c"]
+            sf.create("Deployment_Component__c", [{"Request__c": rid, "Developer__c": dev, "Member__c": m,
+                                                   "Included__c": False, "Resolved__c": False}])
+    print(f"excluded: {', '.join(members)}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -312,14 +332,17 @@ def main():
     s.add_argument("branch")
     tg = sub.add_parser("target")
     tg.add_argument("branch")
+    ex = sub.add_parser("exclude")
+    ex.add_argument("branch")
+    ex.add_argument("members")
     lo = sub.add_parser("leftover")
     lo.add_argument("branch")
     lo.add_argument("mode")
     a = ap.parse_args()
-    if a.cmd in ("event", "update", "diff-status"):
+    if a.cmd in ("event", "update", "diff-status", "exclude"):
         # status write-back must never fail a pipeline step
         try:
-            {"event": cmd_event, "update": cmd_update, "diff-status": cmd_diff_status}[a.cmd](a)
+            {"event": cmd_event, "update": cmd_update, "diff-status": cmd_diff_status, "exclude": cmd_exclude}[a.cmd](a)
         except (SystemExit, Exception) as e:  # noqa: BLE001
             print(f"::warning::Could not write to the DEV org ({a.cmd}): {e}")
         return
