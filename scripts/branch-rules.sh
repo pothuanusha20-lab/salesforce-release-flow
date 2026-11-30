@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Single source of truth for the naming convention and which head may merge into which base.
 # Usage: branch-rules.sh <head-branch> <base-branch>
+#   env EXPECTED_TARGET (optional): the environment branch the work branch was created from
+#   (qa, uat or main, read from its Deployment Request in the DEV org). Without it the type decides:
+#   feature -> qa, bugfix -> qa or uat, hotfix -> main.
 # Exit 0 = allowed. Exit 1 = rejected, with the reason printed (used as the PR check message).
 set -uo pipefail
-HEAD="$1"; BASE="$2"
+HEAD="$1"; BASE="$2"; EXPECTED="${EXPECTED_TARGET:-}"
 
 # Environment-to-environment PRs (release promotion and back-merge)
 case "$HEAD>$BASE" in
@@ -11,22 +14,29 @@ case "$HEAD>$BASE" in
   "uat>qa"|"main>uat") echo "OK: back-merge $HEAD -> $BASE"; exit 0;;
 esac
 
-RE='^(feature|bugfix|hotfix)/(qa|uat|main)/[a-z0-9]+(-[a-z0-9]+)*$'
+# <type>/<STORY>-<RELEASE>, for example feature/ABSC-2345-R24.3
+RE='^(feature|bugfix|hotfix)/[A-Z][A-Z0-9]*-[0-9]+-R[0-9]{2}\.[0-9]{1,2}$'
 if [[ ! "$HEAD" =~ $RE ]]; then
   echo "Branch name '$HEAD' fails the naming convention."
-  echo "Use <type>/<target>/<short-description>: type feature|bugfix|hotfix, target qa|uat|main,"
-  echo "lowercase words joined by hyphens. Example: bugfix/uat/case-comment-report"
+  echo "Use <type>/<STORY>-<RELEASE>: type feature|bugfix|hotfix, story number in capitals like ABSC-2345,"
+  echo "sprint release like R24.3. Example: feature/ABSC-2345-R24.3"
   exit 1
 fi
-TYPE="${BASH_REMATCH[1]}"; TARGET="${BASH_REMATCH[2]}"
+TYPE="${BASH_REMATCH[1]}"
 
-case "$TYPE:$TARGET" in
-  feature:qa|bugfix:qa|bugfix:uat|hotfix:main) ;;
-  *) echo "A $TYPE branch cannot target $TARGET. Allowed: feature->qa, bugfix->qa|uat, hotfix->main."; exit 1;;
+case "$TYPE" in
+  feature) ALLOWED="qa";;
+  bugfix)  ALLOWED="qa uat";;
+  hotfix)  ALLOWED="main";;
 esac
-
-if [[ "$TARGET" != "$BASE" ]]; then
-  echo "Branch '$HEAD' was created from '$TARGET' and may only merge into '$TARGET', not '$BASE'."
+if [[ -n "$EXPECTED" ]]; then
+  [[ " $ALLOWED " == *" $EXPECTED "* ]] || { echo "A $TYPE branch cannot target $EXPECTED. Allowed: feature->qa, bugfix->qa|uat, hotfix->main."; exit 1; }
+  if [[ "$EXPECTED" != "$BASE" ]]; then
+    echo "Branch '$HEAD' was created from '$EXPECTED' and may only merge into '$EXPECTED', not '$BASE'."
+    exit 1
+  fi
+elif [[ " $ALLOWED " != *" $BASE "* ]]; then
+  echo "A $TYPE branch may only merge into: ${ALLOWED// / or }, not '$BASE'."
   exit 1
 fi
 echo "OK: $HEAD -> $BASE"
