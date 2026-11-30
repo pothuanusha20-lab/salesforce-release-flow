@@ -30,4 +30,9 @@ for dp, _, fns in os.walk(os.path.join(delta, "force-app")):
                 dtype += f"({tag('length')})"
             item.update({"label": tag("label"), "dataType": dtype, "object": member.split(":")[1].split(".")[0]})
         out.append(item)
-json.dump(out, sys.stdout)
+# one readable line per component (shown on the Deployment Request record)
+for i in out:
+    if i["type"] == "CustomField":
+        print(f"{i['status']} · Field {i['label']} ({i['object']}.{i['name']}) · {i['dataType']}")
+    else:
+        print(f"{i['status']} · {i['type']} {i['name']}")
