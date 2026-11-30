@@ -237,12 +237,16 @@ def cmd_diff_status(a):
 
 
 def cmd_selections(a):
-    """Ticked lines per file, from the parts the developer selected (Deployment_Part__c.Selected__c)."""
+    """Ticked lines per file: the lines sent from the My Changes tab (Deployment_File__c.Selected__c, a JSON list
+    of line ids) plus any parts selected in the chat (Deployment_Part__c.Selected__c)."""
     sf = SF()
     rid = request_id(sf, a.branch)
     if not rid:
         raise SystemExit(f"No request record for {a.branch}")
     by_file = {}
+    for f in sf.query("SELECT Id, Selected__c FROM Deployment_File__c "
+                      f"WHERE Request__c = {q(rid)} AND Compare__c = null AND Selected_Count__c > 0"):
+        by_file.setdefault(f["Id"], set()).update(json.loads(f["Selected__c"] or "[]"))
     for p in sf.query("SELECT File__c, Line_Ids__c FROM Deployment_Part__c "
                       f"WHERE Request__c = {q(rid)} AND Selected__c = true"):
         by_file.setdefault(p["File__c"], set()).update(json.loads(p["Line_Ids__c"] or "[]"))
