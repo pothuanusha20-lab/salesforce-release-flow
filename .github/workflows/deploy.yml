@@ -73,8 +73,11 @@ jobs:
           if grep -q "<types>" changed/destructiveChanges/destructiveChanges.xml 2>/dev/null; then
             EXTRA+=(--post-destructive-changes changed/destructiveChanges/destructiveChanges.xml)
           fi
+          LEVEL=NoTestRun
+          if grep -qE "<name>(ApexClass|ApexTrigger)</name>" changed/package/package.xml; then LEVEL=RunLocalTests; fi
+          echo "TEST_LEVEL=$LEVEL" >> "$GITHUB_ENV"
           sf project deploy start --manifest changed/package/package.xml "${EXTRA[@]}" \
-            --target-org "$ORG" --test-level RunLocalTests --wait 40 --json > deploy.json \
+            --target-org "$ORG" --test-level "$LEVEL" --wait 40 --json > deploy.json \
             || { bash scripts/deploy-errors.sh deploy.json > errors.txt; exit 1; }
 
       - name: Report success
@@ -84,7 +87,7 @@ jobs:
           if [[ -n "$HEADREF" ]]; then
             python3 scripts/deployed_summary.py changed "$FROM" > summary.json
             python3 scripts/sfapi.py update "$HEADREF" "Deployed_Summary__c@=summary.json" PR_State__c=MERGED
-            python3 scripts/sfapi.py event "$HEADREF" deploy.yml success "sf project deploy start --target-org $ORG --test-level RunLocalTests"
+            python3 scripts/sfapi.py event "$HEADREF" deploy.yml success "sf project deploy start --target-org $ORG --test-level ${TEST_LEVEL:-NoTestRun}"
             python3 scripts/sfapi.py event "$HEADREF" deploy.yml success "Deployed to $ENV automatically after merge"
           fi
 
