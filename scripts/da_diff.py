@@ -271,6 +271,9 @@ def build(args):
         paths = set(out)
     else:
         paths = side_paths(args.left) | side_paths(args.right)
+    if args.members:
+        wanted = {m.strip() for m in args.members.split(",") if m.strip()}
+        paths = {p for p in paths if member_of(p)[0] in wanted}
     left_has = side_paths(args.left)
     right_has = side_paths(args.right)
     records = []
@@ -386,6 +389,7 @@ def main():
     b.add_argument("--right-label", default="")
     b.add_argument("--paths-from-right", action="store_true")
     b.add_argument("--include-identical", action="store_true")
+    b.add_argument("--members", default="", help="only files of these Type:Name members")
     b.add_argument("--out", required=True)
     a = sub.add_parser("apply")
     a.add_argument("--sel", required=True)
