@@ -136,8 +136,8 @@ def main():
     ap.add_argument("--label", default="the target org")
     ap.add_argument("--paths", required=True)
     a = ap.parse_args()
-    paths = [p for p in open(a.paths).read().split("\n") if p and os.path.exists(p)
-             and ("/profiles/" in p or "/permissionsets/" in p)]
+    paths = sorted({p for p in open(a.paths).read().split("\n") if p and os.path.isfile(p)
+                    and ("/profiles/" in p or "/permissionsets/" in p)})
     if not paths:
         return
     branch = in_branch()

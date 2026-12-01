@@ -115,10 +115,11 @@ jobs:
         if: env.MODE != 'delete'
         run: |
           case "$TARGET" in qa) ORG=qa; ENV=QA;; uat) ORG=uat; ENV=UAT;; main) ORG=prod; ENV=Production;; esac
-          { git status --porcelain -- force-app | sed 's/^...//'; cat written.txt 2>/dev/null || true; } \
+          { git status --porcelain -uall -- force-app | sed 's/^...//'; cat written.txt 2>/dev/null || true; } \
             | grep -E '/(profiles|permissionsets)/' | sort -u > access.txt || true
           [[ -s access.txt ]] || { echo "No profiles or permission sets in this commit"; exit 0; }
-          python3 scripts/profile_clean.py --org "$ORG" --label "$ENV" --paths access.txt 2> access-notes.txt
+          python3 scripts/profile_clean.py --org "$ORG" --label "$ENV" --paths access.txt 2> access-notes.txt \
+            || { cat access-notes.txt; tail -3 access-notes.txt > errors.txt; exit 1; }
           cat access-notes.txt
           if [[ -s access-notes.txt ]]; then python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml info "$(head -c 240 access-notes.txt)"; fi
 
