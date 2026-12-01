@@ -47,8 +47,10 @@ jobs:
     timeout-minutes: 40
     needs: [branch-name, target-branch]
     concurrency:
-      group: org-${{ github.base_ref }}
-      cancel-in-progress: false
+      # one check-only deploy per PR (a newer push replaces the older run); Salesforce queues deploys per org
+      # itself. A shared per-org group made GitHub cancel waiting checks when several PRs updated at once.
+      group: validate-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     env:
       HEAD: ${{ github.head_ref }}
       BASE: ${{ github.base_ref }}
