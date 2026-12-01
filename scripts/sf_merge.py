@@ -237,7 +237,7 @@ def merge_text(path, base, ours, theirs, answers, ours_label="your branch", thei
     if notes["theirs"]:
         note.append(f"{notes['theirs']} change(s) from {theirs_label}")
     if notes["ours"]:
-        note.append(f"{notes['ours']} of yours")
+        note.append(f"{notes['ours']} of yours" if ours_label == "your branch" else f"{notes['ours']} of {ours_label}'s")
     if notes["answered"]:
         note.append(f"{notes['answered']} clash(es) as you chose")
     if notes["default"]:
@@ -355,12 +355,21 @@ def cmd_plan(base, ours, theirs, answers):
     return 0
 
 
+TYPE_WORDS = {"PermissionSet": "permission set", "Profile": "profile", "CustomLabels": "custom labels",
+              "AiAuthoringBundle": "agent", "ApexClass": "Apex class", "CustomField": "field", "CustomObject": "object",
+              "Layout": "layout", "Flow": "flow", "LightningComponentBundle": "Lightning component",
+              "PermissionSetGroup": "permission set group", "FlexiPage": "Lightning page"}
+
+
 def member_label(path):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     try:
         from da_diff import member_of
         m = member_of(path)
-        return f"{m[2]} ({m[1]})"
+        name = m[2]
+        if os.path.isfile(path):
+            name = top_label(open(path, encoding="utf-8", errors="replace").read()) or name
+        return f"{name} ({TYPE_WORDS.get(m[1], m[1])})"
     except Exception:  # noqa: BLE001
         return os.path.basename(path)
 
