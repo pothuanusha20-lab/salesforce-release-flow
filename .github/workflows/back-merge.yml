@@ -41,30 +41,37 @@ jobs:
           if [[ -z "$(git log --oneline "origin/$TO..origin/$FROM_BRANCH")" ]]; then
             echo "$TO already contains everything in $FROM_BRANCH"; exit 0
           fi
-          EXISTING=$(gh pr list --base "$TO" --state open --json url,headRefName --jq "[.[] | select(.headRefName == \"$FROM_BRANCH\" or (.headRefName | startswith(\"backmerge/$FROM_BRANCH-into-$TO-\")))][0].url // \"\"")
-          if [[ -n "$EXISTING" ]]; then echo "Back-merge PR already open: $EXISTING"; echo "url=$EXISTING" >> "$GITHUB_OUTPUT"; exit 0; fi
-          if git merge-tree --write-tree --name-only --no-messages "origin/$TO" "origin/$FROM_BRANCH" > mt.txt; then
-            URL=$(gh pr create --base "$TO" --head "$FROM_BRANCH" \
-              --title "Back-merge $FROM_BRANCH into $TO" \
-              --body "Opened automatically after a merge into \`$FROM_BRANCH\`, so these changes are not lost in the next \`$TO\` release. Review and approve like any PR.")
+          # Always from a branch made from the lower branch with the upper one merged in: a PR straight from
+          # main/uat is never "up to date" with the lower branch under the branch rules (it stays BEHIND), and
+          # GitHub's "Update branch" button would merge the lower branch into the upper one.
+          SHA7=$(git rev-parse --short=7 "origin/$FROM_BRANCH")
+          BR="backmerge/$FROM_BRANCH-into-$TO-$SHA7"
+          for OLD in $(gh pr list --base "$TO" --state open --json url,headRefName --jq ".[] | select(.headRefName == \"$FROM_BRANCH\" or (.headRefName | startswith(\"backmerge/$FROM_BRANCH-into-$TO-\"))) | .url + \"|\" + .headRefName"); do
+            OLD_URL=${OLD%%|*}; OLD_HEAD=${OLD#*|}
+            if [[ "$OLD_HEAD" == "$BR" ]]; then echo "Back-merge PR already open: $OLD_URL"; echo "url=$OLD_URL" >> "$GITHUB_OUTPUT"; exit 0; fi
+            gh pr close "$OLD_URL" --comment "Replaced by a new back-merge PR that has the latest \`$FROM_BRANCH\`."
+            [[ "$OLD_HEAD" == backmerge/* ]] && git push -q origin --delete "$OLD_HEAD" || true
+          done
+          git config user.name "deployment-assistant[bot]"; git config user.email "deployment-assistant@users.noreply.github.com"
+          git checkout -q -B "$BR" "origin/$TO"
+          git config merge.sfkey.driver "python3 $PWD/scripts/sf_merge.py driver %O %A %B %P"
+          printf '*.profile-meta.xml merge=sfkey\n*.permissionset-meta.xml merge=sfkey\n*.agent merge=sfkey\n*.labels-meta.xml merge=sfkey\n' > .git/info/attributes
+          export DA_DEFAULT=theirs DA_OURS_LABEL="$TO" DA_THEIRS_LABEL="$FROM_BRANCH" DA_LOG="$RUNNER_TEMP/log.jsonl" DA_CLASHES="$RUNNER_TEMP/cl.jsonl"
+          git merge --no-ff --no-commit "origin/$FROM_BRANCH" || true
+          KEPT=""
+          for f in $(git diff --name-only --diff-filter=U); do
+            if git cat-file -e ":3:$f" 2>/dev/null; then git checkout --theirs -- "$f"; git add -- "$f"; else git rm -q -- "$f"; fi
+            KEPT="$KEPT"$'\n'"- \`$f\`: both changed the same lines; kept \`$FROM_BRANCH\`'s version"
+          done
+          NOTES=$(jq -r '"- " + .path + ": " + .note' "$DA_LOG" 2>/dev/null || true)
+          git commit -q -m "Back-merge $FROM_BRANCH into $TO" -m "Conflicts (if any) resolved by the Deployment Assistant: profiles/permission sets by key, agents by topic, real clashes keep $FROM_BRANCH's version."
+          git push -q origin "HEAD:refs/heads/$BR"
+          if [[ -z "$NOTES$KEPT" ]]; then
+            URL=$(gh pr create --base "$TO" --head "$BR" --title "Back-merge $FROM_BRANCH into $TO" \
+              --body "Opened automatically after a merge into \`$FROM_BRANCH\`, so these changes are not lost in the next \`$TO\` release. It comes from \`$BR\` (made from \`$TO\` with \`$FROM_BRANCH\` merged in). No conflicts. Review and approve like any PR.")
           else
-            BR="backmerge/$FROM_BRANCH-into-$TO-$(git rev-parse --short=7 "origin/$FROM_BRANCH")"
-            git config user.name "deployment-assistant[bot]"; git config user.email "deployment-assistant@users.noreply.github.com"
-            git checkout -q -B "$BR" "origin/$TO"
-            git config merge.sfkey.driver "python3 $PWD/scripts/sf_merge.py driver %O %A %B %P"
-            printf '*.profile-meta.xml merge=sfkey\n*.permissionset-meta.xml merge=sfkey\n*.agent merge=sfkey\n*.labels-meta.xml merge=sfkey\n' > .git/info/attributes
-            export DA_DEFAULT=theirs DA_OURS_LABEL="$TO" DA_THEIRS_LABEL="$FROM_BRANCH" DA_LOG="$RUNNER_TEMP/log.jsonl" DA_CLASHES="$RUNNER_TEMP/cl.jsonl"
-            git merge --no-ff --no-commit "origin/$FROM_BRANCH" || true
-            KEPT=""
-            for f in $(git diff --name-only --diff-filter=U); do
-              if git cat-file -e ":3:$f" 2>/dev/null; then git checkout --theirs -- "$f"; git add -- "$f"; else git rm -q -- "$f"; fi
-              KEPT="$KEPT"$'\n'"- \`$f\`: both changed the same lines; kept \`$FROM_BRANCH\`'s version"
-            done
-            NOTES=$(jq -r '"- " + .path + ": " + .note' "$DA_LOG" 2>/dev/null || true)
-            git commit -q -m "Back-merge $FROM_BRANCH into $TO" -m "Conflicts resolved by the Deployment Assistant: profiles/permission sets by key, agents by topic, real clashes keep $FROM_BRANCH's version."
-            git push -q origin "HEAD:refs/heads/$BR"
             URL=$(gh pr create --base "$TO" --head "$BR" --title "Back-merge $FROM_BRANCH into $TO (conflicts resolved)" \
-              --body "$(printf 'Opened automatically after a merge into `%s`. `%s` and `%s` changed the same files, so this PR comes from `%s` (made from `%s`) with the conflicts resolved:\n\n%s%s\n\nReal clashes keep `%s`'"'"'s version, because that is what is live there. Check those lines before approving.' "$FROM_BRANCH" "$FROM_BRANCH" "$TO" "$BR" "$TO" "$NOTES" "$KEPT" "$FROM_BRANCH")")
+              --body "$(printf 'Opened automatically after a merge into `%s`. `%s` and `%s` changed the same files, so the conflicts were resolved on `%s` (made from `%s`):\n\n%s%s\n\nReal clashes keep `%s`'"'"'s version, because that is what is live there. Check those lines before approving.' "$FROM_BRANCH" "$FROM_BRANCH" "$TO" "$BR" "$TO" "$NOTES" "$KEPT" "$FROM_BRANCH")")
           fi
           echo "url=$URL" >> "$GITHUB_OUTPUT"
           echo "Opened $URL"
