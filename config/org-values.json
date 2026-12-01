@@ -1,0 +1,13 @@
+{
+  "_help": "Values that differ per org. Git keeps the DEV value; before a deploy to qa, uat or prod the pipeline replaces it with that org's value in the files being deployed (scripts/org_values.py). Example: an agent's default_agent_user, a Named Credential URL, an email address.",
+  "values": [
+    {
+      "name": "Example: service agent user",
+      "files": "**/*.agent",
+      "dev": "agent.user@dev.example",
+      "qa": "agent.user@qa.example",
+      "uat": "agent.user@uat.example",
+      "prod": "agent.user@prod.example"
+    }
+  ]
+}

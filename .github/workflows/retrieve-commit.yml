@@ -3,7 +3,11 @@
 # the branch the work branch was created from (the <target> part of its name).
 #   mode=components: whole components (spec v1).
 #   mode=lines:      only the lines sent from the My Changes tab (or parts picked in the chat), applied on top of the branch, then
-#                    checked: every file valid XML, every new field it references included.
+#                    checked: every file valid XML, every new field it references included (access to new fields
+#                    that aren't in the commit is left out of profiles and permission sets), every Flow, Apex class
+#                    and prompt template an agent uses included.
+#   mode=delete:     deletes the named components from the branch (and access to them from permission sets and
+#                    profiles); merging deploys the deletion as a destructive change.
 name: retrieve-commit
 
 on:
@@ -19,7 +23,7 @@ on:
         description: Salesforce username of the developer
         required: true
       mode:
-        description: components or lines
+        description: components, lines or delete
         required: false
         default: components
 
@@ -41,6 +45,9 @@ jobs:
       REQUESTER: ${{ inputs.requester }}
       MODE: ${{ inputs.mode || 'components' }}
       SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+      SF_QA_AUTH_URL: ${{ secrets.SF_QA_AUTH_URL }}      # target org: which components exist there (profiles)
+      SF_UAT_AUTH_URL: ${{ secrets.SF_UAT_AUTH_URL }}
+      SF_PROD_AUTH_URL: ${{ secrets.SF_PROD_AUTH_URL }}
       GH_TOKEN: ${{ secrets.BOT_TOKEN }}   # NOT GITHUB_TOKEN: PRs opened with GITHUB_TOKEN do not trigger pr-checks
     steps:
       - uses: actions/checkout@v4
@@ -53,9 +60,13 @@ jobs:
           TARGET=$(bash scripts/target-of.sh "$BRANCH") || exit 1
           EXPECTED_TARGET="$TARGET" bash scripts/branch-rules.sh "$BRANCH" "$TARGET"
           echo "TARGET=$TARGET" >> "$GITHUB_ENV"
-          [[ "$METADATA" =~ ^[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+(,[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+)*$ ]] \
-            || { echo "::error::Bad metadata list"; exit 1; }
-          [[ "$MODE" =~ ^(components|lines)$ ]] || { echo "::error::mode must be components or lines"; exit 1; }
+          [[ "$MODE" =~ ^(components|lines|delete)$ ]] || { echo "::error::mode must be components, lines or delete"; exit 1; }
+          if [[ "$MODE" == delete ]]; then
+            [[ "$METADATA" =~ ^[A-Za-z0-9_.:,\ -]+$ ]] || { echo "::error::Bad component names"; exit 1; }
+          else
+            [[ "$METADATA" =~ ^[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+(,[A-Za-z0-9]+:[A-Za-z0-9_.\ -]+)*$ ]] \
+              || { echo "::error::Bad metadata list"; exit 1; }
+          fi
 
       - uses: actions/setup-node@v4
         with:
@@ -67,17 +78,27 @@ jobs:
       - name: Log in to DEV
         run: bash scripts/sf-login.sh
 
+      - name: Delete the components
+        if: env.MODE == 'delete'
+        run: |
+          python3 scripts/delete_paths.py "$METADATA" delete.txt > errors.txt 2> notes.txt || exit 1
+          cat errors.txt notes.txt
+          tr '\n' '\0' < delete.txt | xargs -0 git rm -q --
+          python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml success "$(head -c 240 errors.txt)"
+          if [[ -s notes.txt ]]; then python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml info "$(head -c 240 notes.txt)"; fi
+
       - name: Retrieve from DEV
+        if: env.MODE != 'delete'
         run: |
           if [[ "$MODE" == lines ]]; then
-            bash scripts/dev-snapshot.sh "$RUNNER_TEMP/snap" --members "$METADATA" > retrieve.log 2>&1 \
+            bash scripts/dev-snapshot.sh "$RUNNER_TEMP/snap" --members "$METADATA" --target-ref "origin/$TARGET" > retrieve.log 2>&1 \
               || { tail -5 retrieve.log > errors.txt; exit 1; }
           else
-            ARGS=()
-            IFS=',' read -ra ITEMS <<< "$METADATA"
-            for m in "${ITEMS[@]}"; do ARGS+=(--metadata "$m"); done
-            sf project retrieve start "${ARGS[@]}" --target-org dev --json > retrieve.json \
-              || { jq -r '.message // "Retrieve failed"' retrieve.json > errors.txt; exit 1; }
+            # whole components: same snapshot (profiles come with the objects they cover and are laid over the
+            # branch version; labels too), then the snapshot's files replace the branch's
+            bash scripts/dev-snapshot.sh "$RUNNER_TEMP/snap" --members "$METADATA" --target-ref "origin/$TARGET" > retrieve.log 2>&1 \
+              || { tail -5 retrieve.log > errors.txt; exit 1; }
+            cp -R "$RUNNER_TEMP/snap/force-app/." force-app/
           fi
           python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml success "Retrieve the changed files from DEV"
 
@@ -90,12 +111,26 @@ jobs:
           N=$(jq '[.[].selected | length] | add' selections.json)
           python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml success "Apply $N selected lines to $(jq length selections.json) files on top of $TARGET"
 
+      - name: "Check: profiles and permission sets only grant what the target org has"
+        if: env.MODE != 'delete'
+        run: |
+          case "$TARGET" in qa) ORG=qa; ENV=QA;; uat) ORG=uat; ENV=UAT;; main) ORG=prod; ENV=Production;; esac
+          { git status --porcelain -uall -- force-app | sed 's/^...//'; cat written.txt 2>/dev/null || true; } \
+            | grep -E '/(profiles|permissionsets)/' | sort -u > access.txt || true
+          [[ -s access.txt ]] || { echo "No profiles or permission sets in this commit"; exit 0; }
+          python3 scripts/profile_clean.py --org "$ORG" --label "$ENV" --paths access.txt 2> access-notes.txt \
+            || { cat access-notes.txt; tail -3 access-notes.txt > errors.txt; exit 1; }
+          cat access-notes.txt
+          if [[ -s access-notes.txt ]]; then python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml info "$(head -c 240 access-notes.txt)"; fi
+
       - name: "Check: XML valid, referenced fields included"
         if: env.MODE == 'lines'
         run: |
-          python3 scripts/da_diff.py validate --paths written.txt --target "$TARGET" --snap "$RUNNER_TEMP/snap" > check.txt \
-            || { cp check.txt errors.txt; exit 1; }
-          python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml success "Check: XML valid, referenced fields included"
+          python3 scripts/sfapi.py new-fields > new-fields.txt 2>/dev/null || true
+          python3 scripts/da_diff.py validate --paths written.txt --target "$TARGET" --snap "$RUNNER_TEMP/snap" \
+            --new-fields new-fields.txt > check.txt 2> notes.txt || { cp check.txt errors.txt; exit 1; }
+          python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml success "$(head -c 240 check.txt)"
+          if [[ -s notes.txt ]]; then python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml info "$(head -c 240 notes.txt)"; fi
 
       - name: Commit and push
         id: commit
@@ -136,6 +171,10 @@ jobs:
             "Commit_SHA__c='${{ steps.commit.outputs.sha }}'" \
             "Committed_At__c=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           python3 scripts/sfapi.py update "$BRANCH" "PR_Title__c=$TITLE" PR_State__c=OPEN Review_Decision__c=REVIEW_REQUIRED "Commit_Mode__c=$MODE"
+
+      - name: Check the PR against the latest target (behind or in conflict)
+        if: success()
+        run: gh workflow run conflicts.yml --ref main -f target="$TARGET" -f branch="$BRANCH" || echo "::warning::conflict check not started"
 
       - name: Report failure
         if: failure()
