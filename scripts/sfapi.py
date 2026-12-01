@@ -8,6 +8,8 @@
   selections <branch>                              print the ticked lines of a request (JSON)
   leftover <branch> <components|lines>             markdown list of what stays in DEV
   target <branch>                                  the environment branch a work branch came from
+  new-fields                                       Object.Field__c of every custom field created in DEV since the baseline
+  request-create <branch> <target> <username> <description>   request record for a promote/release/revert branch
 
 Environment branches (qa, uat, main) have no request record: request commands exit quietly for them.
 """
@@ -22,7 +24,7 @@ import urllib.parse
 import urllib.request
 
 API = "v62.0"
-WORK_PREFIXES = ("feature/", "bugfix/", "hotfix/")
+WORK_PREFIXES = ("feature/", "bugfix/", "hotfix/", "promote/", "release/", "revert/")
 
 
 def now():
@@ -308,6 +310,39 @@ def cmd_exclude(a):
     print(f"excluded: {', '.join(members)}")
 
 
+def cmd_new_fields(a):
+    """Fields created in DEV after the DA baseline: they exist nowhere else until a PR brings them."""
+    sf = SF()
+    base = sf.query("SELECT Changes_Since__c FROM DA_Setting__mdt WHERE DeveloperName = 'Default'")
+    since = (base[0].get("Changes_Since__c") if base else None) or "2000-01-01T00:00:00Z"
+    since = since.replace("+0000", "Z").split(".")[0].rstrip("Z") + "Z"
+    soql = ("SELECT DeveloperName, EntityDefinition.QualifiedApiName FROM CustomField "
+            f"WHERE CreatedDate > {since} AND NamespacePrefix = null")
+    res = sf.call("GET", f"/services/data/{API}/tooling/query?q=" + urllib.parse.quote(soql))
+    for r in res.get("records", []):
+        ent = (r.get("EntityDefinition") or {}).get("QualifiedApiName")
+        if ent:
+            print(f"{ent}.{r['DeveloperName']}__c")
+
+
+def cmd_request_create(a):
+    """A request record for a branch the pipeline creates (promotion, release, rollback), so status,
+    events and notifications work for it like for any work branch."""
+    sf = SF()
+    users = sf.query(f"SELECT Id FROM User WHERE Username = {q(a.username)} LIMIT 1")
+    rec = {"Branch_Name__c": a.branch, "Target_Branch__c": a.target, "Status__c": "Committing",
+           "Description__c": a.description[:80], "Branch_Created_At__c": now(), "Last_Active_At__c": now(),
+           "Developer__c": users[0]["Id"] if users else None}
+    old = sf.query(f"SELECT Id FROM Deployment_Request__c WHERE Branch_Name__c = {q(a.branch)} LIMIT 1")
+    if old:
+        sf.update("Deployment_Request__c", old[0]["Id"], dict(rec, PR_Number__c=None, PR_URL__c=None, PR_State__c=None,
+                                                             Error_Details__c=None, Deployed_At__c=None))
+        print(f"request reused for {a.branch}")
+    else:
+        sf.create("Deployment_Request__c", [rec])
+        print(f"request created for {a.branch}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -338,6 +373,10 @@ def main():
     lo = sub.add_parser("leftover")
     lo.add_argument("branch")
     lo.add_argument("mode")
+    sub.add_parser("new-fields")
+    rc = sub.add_parser("request-create")
+    for n in ("branch", "target", "username", "description"):
+        rc.add_argument(n)
     a = ap.parse_args()
     if a.cmd in ("event", "update", "diff-status", "exclude"):
         # status write-back must never fail a pipeline step
@@ -347,7 +386,8 @@ def main():
             print(f"::warning::Could not write to the DEV org ({a.cmd}): {e}")
         return
     {"event": cmd_event, "update": cmd_update, "files-replace": cmd_files_replace, "diff-status": cmd_diff_status,
-     "selections": cmd_selections, "leftover": cmd_leftover, "target": cmd_target}[a.cmd](a)
+     "selections": cmd_selections, "leftover": cmd_leftover, "target": cmd_target, "new-fields": cmd_new_fields,
+     "request-create": cmd_request_create}[a.cmd](a)
 
 
 if __name__ == "__main__":

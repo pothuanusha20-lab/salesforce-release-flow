@@ -1,0 +1,47 @@
+# After every merge into qa, uat or main, checks the open work-branch PRs into it, like a release engineer:
+# a PR that is only behind gets the latest target merged in; a PR in conflict is merged safely by key
+# (profiles, permission sets, labels), by topic (Agent Script) or by line; only a real clash is asked,
+# as one plain question, through the agent. Also started by retrieve-commit.yml right after a PR opens.
+name: conflicts
+
+on:
+  push:
+    branches: [qa, uat, main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: qa, uat or main
+        required: true
+      branch:
+        description: Only this work branch (optional)
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: conflicts-${{ inputs.target || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BASE: ${{ inputs.target || github.ref_name }}
+      ONLY: ${{ inputs.branch }}
+      GH_TOKEN: ${{ secrets.BOT_TOKEN }}   # pushes and branch updates with BOT_TOKEN so pr-checks run again
+      SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.BOT_TOKEN }}
+      - name: Open PRs into the target
+        run: |
+          [[ "$BASE" =~ ^(qa|uat|main)$ ]] || { echo "::error::target must be qa, uat or main"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/ci" && cp -R scripts "$RUNNER_TEMP/ci/"   # work branches get checked out below
+          python3 "$RUNNER_TEMP/ci/scripts/conflicts.py" check --base "$BASE" ${ONLY:+--head "$ONLY"}
