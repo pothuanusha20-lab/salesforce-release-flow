@@ -30,7 +30,7 @@ jobs:
     steps:
       - name: Work branches only
         run: |
-          case "$HEAD" in feature/*|bugfix/*|hotfix/*) echo "WORK=true" >> "$GITHUB_ENV";; *) echo "WORK=false" >> "$GITHUB_ENV";; esac
+          case "$HEAD" in feature/*|bugfix/*|hotfix/*|promote/*|release/*|revert/*) echo "WORK=true" >> "$GITHUB_ENV";; *) echo "WORK=false" >> "$GITHUB_ENV";; esac
       - uses: actions/checkout@v4
         if: env.WORK == 'true'
       - uses: actions/setup-node@v4
