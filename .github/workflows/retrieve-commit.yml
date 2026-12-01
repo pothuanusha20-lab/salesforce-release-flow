@@ -94,11 +94,11 @@ jobs:
             bash scripts/dev-snapshot.sh "$RUNNER_TEMP/snap" --members "$METADATA" --target-ref "origin/$TARGET" > retrieve.log 2>&1 \
               || { tail -5 retrieve.log > errors.txt; exit 1; }
           else
-            ARGS=()
-            IFS=',' read -ra ITEMS <<< "$METADATA"
-            for m in "${ITEMS[@]}"; do ARGS+=(--metadata "$m"); done
-            sf project retrieve start "${ARGS[@]}" --target-org dev --json > retrieve.json \
-              || { jq -r '.message // "Retrieve failed"' retrieve.json > errors.txt; exit 1; }
+            # whole components: same snapshot (profiles come with the objects they cover and are laid over the
+            # branch version; labels too), then the snapshot's files replace the branch's
+            bash scripts/dev-snapshot.sh "$RUNNER_TEMP/snap" --members "$METADATA" --target-ref "origin/$TARGET" > retrieve.log 2>&1 \
+              || { tail -5 retrieve.log > errors.txt; exit 1; }
+            cp -R "$RUNNER_TEMP/snap/force-app/." force-app/
           fi
           python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml success "Retrieve the changed files from DEV"
 
