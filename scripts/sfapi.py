@@ -327,11 +327,12 @@ def cmd_new_fields(a):
 
 def cmd_request_create(a):
     """A request record for a branch the pipeline creates (promotion, release, rollback), so status,
-    events and notifications work for it like for any work branch."""
+    events and notifications work for it like for any work branch. Its Last_Active_At__c is old on purpose:
+    the current story is the newest one (Flow sorts empty dates first), and switching to it makes it current."""
     sf = SF()
     users = sf.query(f"SELECT Id FROM User WHERE Username = {q(a.username)} LIMIT 1")
     rec = {"Branch_Name__c": a.branch, "Target_Branch__c": a.target, "Status__c": "Committing",
-           "Description__c": a.description[:80], "Branch_Created_At__c": now(), "Last_Active_At__c": None,
+           "Description__c": a.description[:80], "Branch_Created_At__c": now(), "Last_Active_At__c": "2000-01-01T00:00:00Z",
            "Developer__c": users[0]["Id"] if users else None}
     old = sf.query(f"SELECT Id FROM Deployment_Request__c WHERE Branch_Name__c = {q(a.branch)} LIMIT 1")
     if old:
