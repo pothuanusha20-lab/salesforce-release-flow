@@ -85,6 +85,7 @@ jobs:
           mkdir -p changed
           sf sgd source delta --from "$MB" --to HEAD --output-dir changed --source-dir force-app
           cat changed/package/package.xml
+          [[ -f changed/destructiveChanges/destructiveChanges.xml ]] && { echo "Destructive changes:"; cat changed/destructiveChanges/destructiveChanges.xml; } || true
           python3 scripts/org_values.py "$ORG"   # values that differ per org (config/org-values.json)
 
       - name: Agents (Agent Script) can be deployed to this org

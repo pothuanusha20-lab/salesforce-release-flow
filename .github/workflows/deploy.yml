@@ -67,6 +67,7 @@ jobs:
           echo "FROM=$FROM" >> "$GITHUB_ENV"
           sf sgd source delta --from "$FROM" --to "$AFTER" --output-dir changed --source-dir force-app
           cat changed/package/package.xml
+          [[ -f changed/destructiveChanges/destructiveChanges.xml ]] && { echo "Destructive changes:"; cat changed/destructiveChanges/destructiveChanges.xml; } || true
           python3 scripts/org_values.py "$ORG"
           python3 scripts/sfapi.py event "$HEADREF" deploy.yml info "Delta from the merge commit" || true
 
