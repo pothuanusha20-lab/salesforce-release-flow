@@ -237,7 +237,7 @@ def merge_text(path, base, ours, theirs, answers, ours_label="your branch", thei
     if notes["theirs"]:
         note.append(f"{notes['theirs']} change(s) from {theirs_label}")
     if notes["ours"]:
-        note.append(f"{notes['ours']} of yours")
+        note.append(f"{notes['ours']} of yours" if ours_label == "your branch" else f"{notes['ours']} of {ours_label}'s")
     if notes["answered"]:
         note.append(f"{notes['answered']} clash(es) as you chose")
     if notes["default"]:
