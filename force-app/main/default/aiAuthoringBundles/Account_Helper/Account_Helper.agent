@@ -1,0 +1,50 @@
+system:
+    instructions: "You help sales reps look up an account's partner tier. Keep answers to one sentence."
+    messages:
+        welcome: "Hi! Ask me for an account's partner tier."
+        error: "Sorry, something went wrong. Please try again."
+
+config:
+    developer_name: "Account_Helper"
+    agent_label: "Account Helper"
+    description: "Looks up an account's partner tier for sales reps (Agent Script deployment demo)."
+    agent_type: "AgentforceEmployeeAgent"
+
+language:
+    default_locale: "en_US"
+    additional_locales: ""
+    all_additional_locales: False
+
+start_agent agent_router:
+    label: "Agent Router"
+    description: "Routes account tier questions to Account Tier."
+
+    reasoning:
+        instructions: ->
+            | Route every question about an account's partner tier to Account Tier. For anything else, say politely that you only look up account tiers.
+        actions:
+            go_to_account_tier: @utils.transition to @subagent.account_tier
+
+subagent account_tier:
+    label: "Account Tier"
+    description: "Looks up the partner tier of an account by its name."
+
+    actions:
+        Get_Tier:
+            description: "Returns the partner tier of the account with this name."
+            inputs:
+                accountName: string
+                    description: "The account name exactly as the user wrote it"
+                    is_required: True
+            outputs:
+                message: string
+                    description: "The tier to tell the user"
+                    is_displayable: False
+            target: "flow://Account_Tier_Lookup"
+
+    reasoning:
+        instructions: ->
+            | Ask for the account name if it is missing, then call Get_Tier and tell the user its message in one sentence.
+        actions:
+            get_tier: @actions.Get_Tier
+                with accountName=...
