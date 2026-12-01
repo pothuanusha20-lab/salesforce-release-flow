@@ -169,12 +169,16 @@ def release(rel, to, requester):
     if not re.match(r"^R[0-9]+(\.[0-9]+)*$", rel):
         raise Fail(f"Release must look like R1, R1.1 or R26.2, not '{rel}'.")
     lower = LOWER[to]
-    log = sh("git", "log", f"origin/{to}..origin/{lower}", "--merges", "--first-parent", "--format=%s%x09%b").stdout
+    log = sh("git", "log", f"origin/{to}..origin/{lower}", "--merges", "--first-parent", "--format=%H%x09%s%x09%b").stdout
     stories = []
     for ln in log.splitlines():
-        m = re.match(r"Merge pull request #(\d+) from [^/]+/(\S+)\t?(.*)", ln)
-        if m and not m.group(2).startswith(("backmerge/", "uat", "main", "qa")):
-            stories.append(f"- #{m.group(1)} `{m.group(2)}` {m.group(3).strip()}")
+        m = re.match(r"([0-9a-f]{40})\tMerge pull request #(\d+) from [^/]+/(\S+)\t?(.*)", ln)
+        if not m or m.group(3).startswith(("backmerge/", "uat", "main", "qa")):
+            continue
+        # only PRs that changed Salesforce components belong in the release notes
+        if sh("git", "diff", "--quiet", f"{m.group(1)}^1", m.group(1), "--", "force-app", check=False).returncode == 0:
+            continue
+        stories.append(f"- #{m.group(2)} `{m.group(3)}` {m.group(4).strip()}")
     if not sh("git", "diff", "--name-only", f"origin/{to}", f"origin/{lower}", "--", "force-app").stdout.strip():
         raise Fail(f"{ENV[lower]} has nothing that isn't in {ENV[to]} yet.")
     name = f"release/{rel}"
