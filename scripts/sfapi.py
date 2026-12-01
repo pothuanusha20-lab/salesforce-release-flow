@@ -331,7 +331,7 @@ def cmd_request_create(a):
     sf = SF()
     users = sf.query(f"SELECT Id FROM User WHERE Username = {q(a.username)} LIMIT 1")
     rec = {"Branch_Name__c": a.branch, "Target_Branch__c": a.target, "Status__c": "Committing",
-           "Description__c": a.description[:80], "Branch_Created_At__c": now(), "Last_Active_At__c": now(),
+           "Description__c": a.description[:80], "Branch_Created_At__c": now(), "Last_Active_At__c": None,
            "Developer__c": users[0]["Id"] if users else None}
     old = sf.query(f"SELECT Id FROM Deployment_Request__c WHERE Branch_Name__c = {q(a.branch)} LIMIT 1")
     if old:

@@ -63,6 +63,15 @@ def conflicted_files(base_ref, head_ref):
     return [ln for ln in r.stdout.splitlines()[1:] if ln.strip()]
 
 
+def brings_nothing(base_ref, head_ref):
+    """True when merging head into base changes nothing: everything in the PR already reached base another way
+    (for example a story promoted on its own, then released with the rest)."""
+    r = sh("git", "merge-tree", "--write-tree", "--no-messages", base_ref, head_ref, check=False)
+    if r.returncode != 0 or not r.stdout.split():
+        return False
+    return r.stdout.split()[0] == sh("git", "rev-parse", f"{base_ref}^{{tree}}").stdout.strip()
+
+
 def pr_number(head, base):
     prs = gh_json("pr", "list", "--head", head, "--base", base, "--state", "open", "--json", "number") or []
     return prs[0]["number"] if prs else None
@@ -174,6 +183,15 @@ def check(base, only_head=None):
         if not head.startswith(WORK):
             continue  # environment-to-environment PRs are handled by back-merge.yml
         files = conflicted_files(f"origin/{base}", f"origin/{head}")
+        if not files and brings_nothing(f"origin/{base}", f"origin/{head}"):
+            n = p["number"]
+            sh("gh", "pr", "close", str(n), "--comment",
+               f"Everything in this PR is already in `{base}` (it arrived through another PR), so there's nothing "
+               f"left to merge. Closed automatically; nothing is lost.", check=False)
+            sfapi("update", head, "Status__c=Closed", "PR_State__c=closed")
+            sfapi("event", head, "conflicts", "info", f"PR #{n} closed: everything in it is already in {base}")
+            print(f"PR #{n} ({head}) brings nothing new to {base}: closed")
+            continue
         behind = int(sh("git", "rev-list", "--count", f"origin/{head}..origin/{base}").stdout.strip() or 0)
         if files:
             print(f"PR #{p['number']} ({head}) conflicts with {base} in: {', '.join(files)}")
