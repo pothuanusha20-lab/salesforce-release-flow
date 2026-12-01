@@ -39,6 +39,9 @@ class Fail(Exception):
 
 
 def sfapi(*args):
+    if DRY["on"]:
+        print("(dry run) DEV:", " ".join(args[:3]))
+        return
     subprocess.run(["python3", os.path.join(HERE, "sfapi.py"), *args])
 
 
@@ -55,6 +58,7 @@ def remote_branch_exists(name):
 
 
 CURRENT = {}
+DRY = {"on": False}   # --dry-run: everything local, nothing pushed, no PR, nothing written to DEV
 
 
 def prepare_branch(name, start, to, requester="", description=""):
@@ -64,7 +68,8 @@ def prepare_branch(name, start, to, requester="", description=""):
         prs = gh_json("pr", "list", "--head", name, "--state", "open", "--json", "number,url") or []
         if prs:
             raise Fail(f"{name} already has an open PR: #{prs[0]['number']} {prs[0]['url']}")
-        sh("git", "push", "-q", "origin", "--delete", name)
+        if not DRY["on"]:
+            sh("git", "push", "-q", "origin", "--delete", name)
     sh("git", "checkout", "-q", "-B", name, start)
     if requester:
         sfapi("request-create", name, to, requester, description)
@@ -79,6 +84,9 @@ def keyed_merges():
 
 
 def open_pr(name, to, title, body, requester, description):
+    if DRY["on"]:
+        print(f"(dry run) would push {name} and open a PR into {to}: {title}\n{body}")
+        return ""
     if CURRENT.get("branch") != name:
         sfapi("request-create", name, to, requester, description)
     sh("git", "push", "-q", "origin", f"HEAD:refs/heads/{name}")
@@ -103,9 +111,10 @@ def story_merges(story, lower):
         prs = gh_json("pr", "list", "--state", "merged", "--head", story, "--base", lower,
                       "--json", "number,headRefName,mergeCommit,mergedAt,title") or []
     else:
-        prs = [p for p in gh_json("pr", "list", "--state", "merged", "--base", lower, "--search", story, "--limit", "50",
+        # no --search: GitHub search reads the "-4" in "DA-4" as "exclude 4"
+        prs = [p for p in gh_json("pr", "list", "--state", "merged", "--base", lower, "--limit", "300",
                                   "--json", "number,headRefName,mergeCommit,mergedAt,title") or []
-               if re.match(rf"^(feature|bugfix|hotfix)/{re.escape(story)}-R", p["headRefName"])]
+               if re.match(rf"^(feature|bugfix|hotfix)/{re.escape(story)}-R", p["headRefName"], re.I)]
     return sorted(prs, key=lambda p: p["mergedAt"])
 
 
@@ -118,21 +127,40 @@ def promote(story, to, requester):
     name = "promote/" + head.split("/", 1)[1]
     prepare_branch(name, f"origin/{to}", to, requester, f"Promote {head.split('/', 1)[1]}")
     keyed_merges()
+    env = dict(os.environ, DA_THEIRS_LABEL=story, DA_OURS_LABEL=to)
     for p in prs:
-        r = sh("git", "cherry-pick", "-m", "1", "-x", "--allow-empty", p["mergeCommit"]["oid"], check=False,
-               env=dict(os.environ, DA_THEIRS_LABEL=to, DA_OURS_LABEL=story))
-        if r.returncode != 0:
-            files = sh("git", "diff", "--name-only", "--diff-filter=U").stdout.split()
-            sh("git", "cherry-pick", "--abort", check=False)
-            raise Fail(f"{head} can't go to {ENV[to]} on its own: {', '.join(os.path.basename(f) for f in files) or 'its files'} "
-                       f"also carry other {ENV[lower]} work that isn't in {ENV[to]} yet. Release {ENV[lower]} to "
-                       f"{ENV[to]} as a whole, or promote that other story first.")
-    if not sh("git", "diff", "--name-only", f"origin/{to}", "HEAD").stdout.strip():
-        raise Fail(f"Everything in {head} is already in {ENV[to]}.")
+        # only the story's Salesforce changes travel; anything else (pipeline files) keeps the target's version
+        sh("git", "cherry-pick", "-n", "-m", "1", p["mergeCommit"]["oid"], check=False, env=env)
+        unmerged = [f for f in sh("git", "diff", "--name-only", "--diff-filter=U").stdout.split("\n") if f]
+        for f in unmerged:
+            if f.startswith("force-app/"):
+                continue
+            if sh("git", "cat-file", "-e", f":2:{f}", check=False).returncode == 0:
+                sh("git", "checkout", "--ours", "--", f)
+                sh("git", "add", "--", f)
+            else:
+                sh("git", "rm", "-q", "--cached", "--", f, check=False)
+        for f in [x for x in sh("git", "diff", "--cached", "--name-only").stdout.split("\n") if x]:
+            if not f.startswith("force-app/"):
+                sh("git", "reset", "-q", "HEAD", "--", f, check=False)
+                sh("git", "checkout", "-q", "HEAD", "--", f, check=False)
+        sh("git", "clean", "-fdq", "--", ".", ":!force-app", check=False)
+        left = [f for f in sh("git", "diff", "--name-only", "--diff-filter=U").stdout.split("\n") if f]
+        if left:
+            sh("git", "reset", "-q", "--hard", "HEAD")
+            raise Fail(f"{head} can't go to {ENV[to]} on its own: the same components "
+                       f"({', '.join(os.path.basename(f) for f in left)}) also hold other {ENV[lower]} work that isn't "
+                       f"in {ENV[to]} yet. Release {ENV[lower]} to {ENV[to]} as a whole, or promote that other story first.")
+        if sh("git", "diff", "--cached", "--quiet", check=False).returncode != 0:
+            sh("git", "commit", "-q", "-m", f"Promote {head} (PR #{p['number']}) to {to}",
+               "-m", f"Cherry-picked from {p['mergeCommit']['oid'][:10]}: Salesforce components only.")
+    if not sh("git", "diff", "--name-only", f"origin/{to}", "HEAD", "--", "force-app").stdout.strip():
+        raise Fail(f"Everything {head} changed is already in {ENV[to]}.")
     nums = ", ".join(f"#{p['number']}" for p in prs)
     title = f"Promote {head.split('/', 1)[1]} to {ENV[to]}"
-    body = (f"Promotes story `{head}` (PR {nums} into `{lower}`) to `{to}` on its own, without the rest of `{lower}`.\n"
-            f"Requested by {requester} via the Agentforce Deployment Assistant.\n\n**Changes**\n```\n{stat(to)}\n```\n\n"
+    body = (f"Promotes story `{head}` (PR {nums} into `{lower}`) to `{to}` on its own, without the rest of `{lower}`: "
+            f"its Salesforce components only.\nRequested by {requester} via the Agentforce Deployment Assistant.\n\n"
+            f"**Changes**\n```\n{stat(to)}\n```\n\n"
             f"Merging into `{to}` deploys automatically" + (" after the production approval." if to == "main" else "."))
     return open_pr(name, to, title, body, requester, f"Promote {head.split('/', 1)[1]}")
 
@@ -193,7 +221,9 @@ def main():
     ap.add_argument("--pr", default="")
     ap.add_argument("--requester", required=True)
     ap.add_argument("--report-branch", default="", help="request to write a failure to (the developer's current one)")
+    ap.add_argument("--dry-run", action="store_true", help="only show what would happen")
     a = ap.parse_args()
+    DRY["on"] = a.dry_run
     sh("git", "config", "user.name", "deployment-assistant[bot]")
     sh("git", "config", "user.email", "deployment-assistant@users.noreply.github.com")
     sh("git", "fetch", "-q", "origin", "--prune")
