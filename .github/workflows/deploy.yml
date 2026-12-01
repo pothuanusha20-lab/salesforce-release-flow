@@ -1,6 +1,9 @@
 # Merge = deploy. Every push to qa, uat or main (only possible through an approved PR,
 # because of branch protection) deploys the delta of that push to the matching org.
 # main deploys to Production and waits for the "production" environment's required reviewers.
+# Per-org values (config/org-values.json) are set before the deploy. Agents (Agent Script) in the delta are
+# published and activated in the org after the deploy. The merged work branch is deleted afterwards
+# (it can be restored from its PR in GitHub).
 name: deploy
 
 on:
@@ -64,6 +67,7 @@ jobs:
           echo "FROM=$FROM" >> "$GITHUB_ENV"
           sf sgd source delta --from "$FROM" --to "$AFTER" --output-dir changed --source-dir force-app
           cat changed/package/package.xml
+          python3 scripts/org_values.py "$ORG"
           python3 scripts/sfapi.py event "$HEADREF" deploy.yml info "Delta from the merge commit" || true
 
       - name: Deploy with tests
@@ -80,6 +84,19 @@ jobs:
             --target-org "$ORG" --test-level "$LEVEL" --wait 40 --json > deploy.json \
             || { bash scripts/deploy-errors.sh deploy.json > errors.txt; exit 1; }
 
+      - name: Publish and activate agents
+        run: |
+          AGENTS=$(python3 -c "import re;t=open('changed/package/package.xml').read();m=re.search(r'<types>((?:(?!</types>).)*<name>AiAuthoringBundle</name>)',t,re.S);print(' '.join(re.findall(r'<members>([^<]+)</members>',m.group(1))) if m else '')")
+          [[ -n "$AGENTS" ]] || { echo "No agents in this deploy"; exit 0; }
+          for A in $AGENTS; do
+            sf agent publish authoring-bundle --api-name "$A" -o "$ORG" --json > publish.json \
+              || { echo "Agent $A was deployed but could not be published in $ENV: $(jq -r '.message // empty' publish.json | head -c 400)" > errors.txt; exit 1; }
+            V=$(sf data query -o "$ORG" --json -q "SELECT VersionNumber FROM BotVersion WHERE BotDefinition.DeveloperName = '$A' ORDER BY VersionNumber DESC LIMIT 1" | jq -r '.result.records[0].VersionNumber')
+            sf agent activate --api-name "$A" -o "$ORG" --version "$V" --json > activate.json \
+              || { echo "Agent $A version $V was published but could not be activated in $ENV: $(jq -r '.message // empty' activate.json | head -c 400)" > errors.txt; exit 1; }
+            python3 scripts/sfapi.py event "$HEADREF" deploy.yml success "Agent $A published and activated in $ENV (version $V)" || true
+          done
+
       - name: Report success
         if: success()
         run: |
@@ -90,6 +107,16 @@ jobs:
             python3 scripts/sfapi.py event "$HEADREF" deploy.yml success "sf project deploy start --target-org $ORG --test-level ${TEST_LEVEL:-NoTestRun}"
             python3 scripts/sfapi.py event "$HEADREF" deploy.yml success "Deployed to $ENV automatically after merge"
           fi
+
+      - name: Delete the merged work branch
+        if: success() && env.HEADREF != ''
+        env:
+          GH_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          case "$HEADREF" in feature/*|bugfix/*|hotfix/*|promote/*|release/*|revert/*|backmerge/*) ;; *) exit 0;; esac
+          OPEN=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$HEADREF" --state open --json number --jq 'length')
+          [[ "$OPEN" == "0" ]] || { echo "$HEADREF still has an open PR; keeping it"; exit 0; }
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$HEADREF" >/dev/null && echo "Deleted $HEADREF" || echo "::warning::Could not delete $HEADREF"
 
       - name: Report failure
         if: failure()

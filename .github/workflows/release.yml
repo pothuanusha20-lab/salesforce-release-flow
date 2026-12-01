@@ -1,0 +1,68 @@
+# Started by Agentforce (Flow "DA - Release"): release-manager work that ends in a normal PR (checks, review,
+# merge = deploy), never a direct deploy.
+#   mode=promote:  one story to uat or main (cherry-pick of its merge into the environment below)
+#   mode=release:  everything in the environment below as release/<RELEASE>, with release notes
+#   mode=rollback: revert PR of a merged PR into the environment it went to
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: promote, release or rollback
+        required: true
+      branch:
+        description: Story branch or story number (promote), release like R26.2 (release), PR number (rollback)
+        required: true
+      target:
+        description: uat or main (promote, release)
+        required: false
+        default: ""
+      requester:
+        description: Salesforce username of the developer
+        required: true
+      key:
+        description: The developer's current work branch (where a failure is reported)
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-${{ inputs.mode }}-${{ inputs.branch }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MODE: ${{ inputs.mode }}
+      WHAT: ${{ inputs.branch }}
+      TO: ${{ inputs.target }}
+      REQUESTER: ${{ inputs.requester }}
+      REPORT: ${{ inputs.key }}
+      GH_TOKEN: ${{ secrets.BOT_TOKEN }}   # PRs opened with BOT_TOKEN trigger pr-checks
+      SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.BOT_TOKEN }}
+      - name: Check inputs
+        run: |
+          [[ "$MODE" =~ ^(promote|release|rollback)$ ]] || { echo "::error::mode must be promote, release or rollback"; exit 1; }
+          [[ "$WHAT" =~ ^[A-Za-z0-9/._-]+$ ]] || { echo "::error::Bad story, release or PR number"; exit 1; }
+          [[ -z "$TO" || "$TO" =~ ^(uat|main)$ ]] || { echo "::error::target must be uat or main"; exit 1; }
+      - name: Open the PR
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci" && cp -R scripts "$RUNNER_TEMP/ci/"
+          case "$MODE" in
+            promote)  ARGS=(--story "$WHAT" --to "$TO");;
+            release)  ARGS=(--release "$WHAT" --to "$TO");;
+            rollback) ARGS=(--pr "$WHAT");;
+          esac
+          python3 "$RUNNER_TEMP/ci/scripts/release.py" "$MODE" "${ARGS[@]}" --requester "$REQUESTER" --report-branch "$REPORT"

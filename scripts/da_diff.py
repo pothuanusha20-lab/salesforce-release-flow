@@ -21,8 +21,9 @@ import xml.etree.ElementTree as ET
 
 ROOT_PREFIX = "force-app/main/default/"
 MAX_JSON = 120000          # Long Text Area limit is 131,072 characters
-TYPE_ORDER = ["CustomObject", "CustomField", "ValidationRule", "RecordType", "ListView", "Layout", "FlexiPage",
-              "PermissionSet", "Flow", "ApexClass", "ApexTrigger", "LightningComponentBundle", "CustomTab"]
+TYPE_ORDER = ["CustomObject", "CustomField", "ValidationRule", "RecordType", "ListView", "GlobalValueSet", "Layout",
+              "FlexiPage", "CustomLabels", "PermissionSet", "PermissionSetGroup", "Profile", "Flow", "ApexClass",
+              "ApexTrigger", "LightningComponentBundle", "CustomTab", "CustomApplication", "AiAuthoringBundle"]
 
 
 # ---------------------------------------------------------------- reading the two sides
@@ -230,10 +231,14 @@ def member_of(path):
         return f"CustomObject:{obj}", "CustomObject", obj
     folders = {"layouts": "Layout", "flexipages": "FlexiPage", "permissionsets": "PermissionSet", "flows": "Flow",
                "classes": "ApexClass", "triggers": "ApexTrigger", "tabs": "CustomTab", "applications":
-               "CustomApplication", "lwc": "LightningComponentBundle", "aura": "AuraDefinitionBundle"}
+               "CustomApplication", "lwc": "LightningComponentBundle", "aura": "AuraDefinitionBundle",
+               "profiles": "Profile", "aiAuthoringBundles": "AiAuthoringBundle", "labels": "CustomLabels",
+               "globalValueSets": "GlobalValueSet", "permissionsetgroups": "PermissionSetGroup",
+               "genAiPromptTemplates": "GenAiPromptTemplate", "quickActions": "QuickAction"}
     t = folders.get(folder, folder)
-    if t in ("LightningComponentBundle", "AuraDefinitionBundle") and len(parts) > 1:
+    if t in ("LightningComponentBundle", "AuraDefinitionBundle", "AiAuthoringBundle") and len(parts) > 1:
         name = parts[1]
+    name = re.sub(r"\.(globalValueSet|permissionsetgroup|genAiPromptTemplate|quickAction)-meta\.xml$", "", name)
     if t == "Layout":
         name = name.replace("%28", "(").replace("%29", ")")
     return f"{t}:{name}", t, name
@@ -273,6 +278,8 @@ def build(args):
         paths = side_paths(args.left) | side_paths(args.right)
     if args.members:
         wanted = {m.strip() for m in args.members.split(",") if m.strip()}
+        if any(m.startswith("CustomLabel:") for m in wanted):
+            wanted.add("CustomLabels:CustomLabels")  # all labels live in one file
         paths = {p for p in paths if member_of(p)[0] in wanted}
     left_has = side_paths(args.left)
     right_has = side_paths(args.right)
@@ -353,10 +360,43 @@ def apply(args):
 
 
 # ---------------------------------------------------------------- validate
+AGENT_TARGET = re.compile(r'target:\s*"(flow|apex|prompt|generatePromptResponse)://([A-Za-z0-9_]+)"')
+AGENT_DEP_PATH = {"flow": "flows/{}.flow-meta.xml", "apex": "classes/{}.cls",
+                  "prompt": "genAiPromptTemplates/{}.genAiPromptTemplate-meta.xml",
+                  "generatePromptResponse": "genAiPromptTemplates/{}.genAiPromptTemplate-meta.xml"}
+AGENT_DEP_KIND = {"flow": "Flow", "apex": "Apex class", "prompt": "prompt template",
+                  "generatePromptResponse": "prompt template"}
+
+
+def new_dev_fields(args):
+    """Fields created in DEV that are not deployed anywhere yet (sfapi.py new-fields), or the DEV snapshot."""
+    out = set()
+    if getattr(args, "new_fields", None) and os.path.exists(args.new_fields):
+        with open(args.new_fields) as fh:
+            out |= {ln.strip() for ln in fh if "." in ln}
+    return out
+
+
+def trim_access(path, text, missing):
+    """Profiles and permission sets: drop access entries for new fields that are not in this commit.
+    Granting access to a field that doesn't exist in the target org fails the deploy, and the access belongs
+    with the story that brings the field."""
+    dropped = []
+    def repl(m):
+        f = re.search(r"<field>([^<]+)</field>", m.group(0))
+        if f and f.group(1) in missing:
+            dropped.append(f.group(1))
+            return ""
+        return m.group(0)
+    text = re.sub(r"[ \t]*<fieldPermissions>.*?</fieldPermissions>\n?", repl, text, flags=re.S)
+    return text, dropped
+
+
 def validate(args):
     with open(args.paths) as fh:
         paths = [p for p in fh.read().split("\n") if p]
-    errors = []
+    errors, notes = [], []
+    new_fields = new_dev_fields(args)
     for path in paths:
         if not os.path.exists(path):
             continue
@@ -369,12 +409,35 @@ def validate(args):
             except ET.ParseError as e:
                 errors.append(f"{member} would not be valid XML with this selection ({e}).")
                 continue
+
+        def missing_field(ref):
+            if os.path.exists(field_path(ref)):
+                return False  # in the target branch already, or part of this commit
+            return ref in new_fields or os.path.exists(os.path.join(args.snap, field_path(ref)))
+
+        if "/profiles/" in path or "/permissionsets/" in path:
+            refs = re.findall(r"<field>([A-Za-z0-9_]+\.[A-Za-z0-9_]+__c)</field>", text)
+            gone = {r for r in refs if missing_field(r)}
+            if gone:
+                text, dropped = trim_access(path, text, gone)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                notes.append(f"{member}: left out access to {', '.join(sorted(set(dropped)))} "
+                             f"(not in this commit and not in {args.target})")
+            continue
         for ref in field_refs(path, text.splitlines(keepends=True)):
-            # only fields created in DEV (present in the DEV snapshot) can be missing; others already exist
-            if not os.path.exists(field_path(ref)) and os.path.exists(os.path.join(args.snap, field_path(ref))):
-                errors.append(f"{member} references {ref.split('.', 1)[1]}, which is not in this commit "
-                              f"and not in {args.target}.")
-    print("\n".join(errors) if errors else "Check: XML valid, referenced fields included")
+            if missing_field(ref):
+                errors.append(f"{member} uses field {ref}, which is not in this commit and not in {args.target}. "
+                              f"Tick {ref.split('.', 1)[1]} in the checklist too, or leave {member} out.")
+        if path.endswith(".agent"):
+            for kind, name in sorted(set(AGENT_TARGET.findall(text))):
+                dep = ROOT_PREFIX + AGENT_DEP_PATH[kind].format(name)
+                if not os.path.exists(dep):
+                    errors.append(f"Agent {member} uses {AGENT_DEP_KIND[kind]} {name}, which is not in this commit "
+                                  f"and not in {args.target}. Tick it in the checklist too.")
+    for n in notes:
+        print(n, file=sys.stderr)
+    print("\n".join(errors) if errors else "Check: XML valid, referenced fields and agent actions included")
     if errors:
         sys.exit(1)
 
@@ -399,6 +462,7 @@ def main():
     v.add_argument("--paths", required=True)
     v.add_argument("--target", required=True)
     v.add_argument("--snap", required=True, help="DEV snapshot folder (fields there are new fields)")
+    v.add_argument("--new-fields", default="", help="file listing Object.Field__c created in DEV (sfapi.py new-fields)")
     args = ap.parse_args()
     {"build": build, "apply": apply, "validate": validate}[args.cmd](args)
 

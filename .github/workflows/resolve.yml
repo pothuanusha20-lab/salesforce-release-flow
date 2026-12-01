@@ -1,0 +1,55 @@
+# Started by Agentforce (Flow "DA - Update Branch") when "update my branch" hits a merge conflict, and again
+# after each answer ("keep mine" / "keep qa's"). Brings the target into the work branch: profiles and permission
+# sets merge by permission, Agent Script by topic, other files by line; real clashes use the developer's answers.
+# Pushes one normal merge commit (never a force-push); the PR's checks run again. When a clash has no answer yet,
+# nothing is pushed and the question is stored for the agent to ask.
+name: resolve
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Work branch
+        required: true
+      key:
+        description: Answers so far, id=mine;id=theirs
+        required: false
+        default: ""
+      requester:
+        description: Salesforce username of the developer
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: commit-${{ inputs.branch }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BRANCH: ${{ inputs.branch }}
+      ANSWERS: ${{ inputs.key }}
+      REQUESTER: ${{ inputs.requester }}
+      GH_TOKEN: ${{ secrets.BOT_TOKEN }}
+      SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main            # the scripts come from main; the work branch is checked out by conflicts.py
+          fetch-depth: 0
+          token: ${{ secrets.BOT_TOKEN }}
+      - name: Check inputs
+        run: |
+          bash scripts/branch-rules.sh --name "$BRANCH"
+          [[ -z "$ANSWERS" || "$ANSWERS" =~ ^[0-9a-f]{8}=(mine|theirs)(\;[0-9a-f]{8}=(mine|theirs))*$ ]] || { echo "::error::Bad answers"; exit 1; }
+      - name: Merge the target into the branch
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci" && cp -R scripts "$RUNNER_TEMP/ci/"
+          python3 "$RUNNER_TEMP/ci/scripts/conflicts.py" resolve --branch "$BRANCH" --answers "$ANSWERS" --requester "$REQUESTER"
+      - name: Report failure
+        if: failure()
+        run: python3 "$RUNNER_TEMP/ci/scripts/sfapi.py" event "$BRANCH" resolve.yml error "Could not bring the target into $BRANCH; see the run" || true
