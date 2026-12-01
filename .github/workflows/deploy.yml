@@ -76,6 +76,10 @@ jobs:
       - name: Deploy with tests
         run: |
           if ! grep -q "<types>" changed/package/package.xml; then echo "Nothing to deploy"; exit 0; fi
+          if ! sf org display -o "$ORG" >/dev/null 2>&1; then
+            echo "No Salesforce org is connected for $ENV (GitHub secret SF_$(echo "$ORG" | tr a-z A-Z)_AUTH_URL is missing), so nothing was deployed. Ask the admin to add it." | tee errors.txt
+            exit 1
+          fi
           EXTRA=()
           if grep -q "<types>" changed/destructiveChanges/destructiveChanges.xml 2>/dev/null; then
             EXTRA+=(--post-destructive-changes changed/destructiveChanges/destructiveChanges.xml)

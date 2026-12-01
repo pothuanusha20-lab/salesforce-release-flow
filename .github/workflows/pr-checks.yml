@@ -108,6 +108,11 @@ jobs:
       - name: Check-only deploy with tests
         run: |
           if ! grep -q "<types>" changed/package/package.xml; then echo "Nothing to validate"; exit 0; fi
+          if ! sf org display -o "$ORG" >/dev/null 2>&1; then
+            case "$BASE" in qa) E=QA;; uat) E=UAT;; *) E=Production;; esac
+            echo "No Salesforce org is connected for $E (GitHub secret SF_$(echo "$ORG" | tr a-z A-Z)_AUTH_URL is missing), so Salesforce changes can't be checked or deployed there. Ask the admin to add it." | tee errors.txt
+            exit 1
+          fi
           EXTRA=()
           if grep -q "<types>" changed/destructiveChanges/destructiveChanges.xml 2>/dev/null; then
             EXTRA+=(--post-destructive-changes changed/destructiveChanges/destructiveChanges.xml)
