@@ -45,6 +45,9 @@ jobs:
       REQUESTER: ${{ inputs.requester }}
       MODE: ${{ inputs.mode || 'components' }}
       SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
+      SF_QA_AUTH_URL: ${{ secrets.SF_QA_AUTH_URL }}      # target org: which components exist there (profiles)
+      SF_UAT_AUTH_URL: ${{ secrets.SF_UAT_AUTH_URL }}
+      SF_PROD_AUTH_URL: ${{ secrets.SF_PROD_AUTH_URL }}
       GH_TOKEN: ${{ secrets.BOT_TOKEN }}   # NOT GITHUB_TOKEN: PRs opened with GITHUB_TOKEN do not trigger pr-checks
     steps:
       - uses: actions/checkout@v4
@@ -107,6 +110,17 @@ jobs:
           python3 scripts/da_diff.py apply --sel selections.json --snap "$RUNNER_TEMP/snap" --written written.txt 2> errors.txt
           N=$(jq '[.[].selected | length] | add' selections.json)
           python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml success "Apply $N selected lines to $(jq length selections.json) files on top of $TARGET"
+
+      - name: "Check: profiles and permission sets only grant what the target org has"
+        if: env.MODE != 'delete'
+        run: |
+          case "$TARGET" in qa) ORG=qa; ENV=QA;; uat) ORG=uat; ENV=UAT;; main) ORG=prod; ENV=Production;; esac
+          { git status --porcelain -- force-app | sed 's/^...//'; cat written.txt 2>/dev/null || true; } \
+            | grep -E '/(profiles|permissionsets)/' | sort -u > access.txt || true
+          [[ -s access.txt ]] || { echo "No profiles or permission sets in this commit"; exit 0; }
+          python3 scripts/profile_clean.py --org "$ORG" --label "$ENV" --paths access.txt 2> access-notes.txt
+          cat access-notes.txt
+          if [[ -s access-notes.txt ]]; then python3 scripts/sfapi.py event "$BRANCH" retrieve-commit.yml info "$(head -c 240 access-notes.txt)"; fi
 
       - name: "Check: XML valid, referenced fields included"
         if: env.MODE == 'lines'
