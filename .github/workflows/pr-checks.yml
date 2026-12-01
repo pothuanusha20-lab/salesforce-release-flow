@@ -1,6 +1,8 @@
 # Runs on every PR into qa, uat or main. The three job names below are the REQUIRED
 # status checks in the branch protection rules: branch-name, target-branch, validate.
 # The report job (not required) writes the results to the DEV org for the Pull Request tab.
+# The scan job (not required) runs Salesforce Code Analyzer when Apex or LWC changed.
+# Repository variables: FREEZE (e.g. "main" or "uat,main") and FREEZE_NOTE put environments in a release freeze.
 name: pr-checks
 
 on:
@@ -20,14 +22,16 @@ jobs:
       - name: Naming convention
         run: |
           case "$HEAD" in qa|uat|main) echo "Environment branch, naming check not applicable"; exit 0;; esac
-          RE='^(feature|bugfix|hotfix)/[A-Z][A-Z0-9]*-[0-9]+-R[0-9]+(\.[0-9]+)*$'
-          [[ "$HEAD" =~ $RE ]] || { echo "::error::Branch '$HEAD' fails the naming convention <type>/<STORY>-<RELEASE>, for example feature/ABSC-2345-R24.3"; exit 1; }
+          OUT=$(bash scripts/branch-rules.sh --name "$HEAD") || { echo "::error::$(echo "$OUT" | tr '\n' ' ')"; exit 1; }
+          echo "$OUT"
 
   target-branch:
     runs-on: ubuntu-latest
     env:
       HEAD: ${{ github.head_ref }}
       BASE: ${{ github.base_ref }}
+      FREEZE: ${{ vars.FREEZE }}
+      FREEZE_NOTE: ${{ vars.FREEZE_NOTE }}
       SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
     steps:
       - uses: actions/checkout@v4
@@ -81,6 +85,22 @@ jobs:
           mkdir -p changed
           sf sgd source delta --from "$MB" --to HEAD --output-dir changed --source-dir force-app
           cat changed/package/package.xml
+          python3 scripts/org_values.py "$ORG"   # values that differ per org (config/org-values.json)
+
+      - name: Agents (Agent Script) can be deployed to this org
+        run: |
+          AGENTS=$(python3 -c "import re,sys;t=open('changed/package/package.xml').read();m=re.search(r'<types>((?:(?!</types>).)*<name>AiAuthoringBundle</name>)',t,re.S);print(' '.join(re.findall(r'<members>([^<]+)</members>',m.group(1))) if m else '')")
+          [[ -n "$AGENTS" ]] || { echo "No agents in this PR"; exit 0; }
+          case "$BASE" in qa) ENV=QA;; uat) ENV=UAT;; main) ENV=Production;; esac
+          if ! sf data query -o "$ORG" -q "SELECT Id FROM BotDefinition LIMIT 1" --json > bots.json 2>/dev/null; then
+            echo "The $ENV org doesn't have Agentforce turned on, so agent $AGENTS can't be deployed there. Ask your Salesforce admin to turn on Agentforce (Setup > Agentforce Agents) in $ENV, then run the checks again." | tee errors.txt
+            exit 1
+          fi
+          for A in $AGENTS; do
+            sf agent validate authoring-bundle --api-name "$A" -o "$ORG" --json > agent-validate.json \
+              || { echo "Agent $A doesn't compile in $ENV: $(jq -r '.message // .result // empty' agent-validate.json | head -c 600)" | tee errors.txt; exit 1; }
+            echo "Agent $A compiles in $ENV"
+          done
 
       - name: Check-only deploy with tests
         run: |
@@ -111,9 +131,60 @@ jobs:
         if: failure()
         run: bash scripts/report-status.sh "$HEAD" "Checks Failed" errors.txt || true
 
+  scan:
+    # Salesforce Code Analyzer on the Apex and LWC this PR changes (advisory: not a required check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BASE: ${{ github.base_ref }}
+    outputs:
+      result: ${{ steps.scan.outputs.result }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Changed code
+        id: files
+        run: |
+          git diff --name-only --diff-filter=AMR "$(git merge-base "origin/$BASE" HEAD)" HEAD -- force-app \
+            | grep -E '/(classes|triggers)/.*\.(cls|trigger)$|/lwc/.*\.(js|html)$' > code.txt || true
+          echo "count=$(wc -l < code.txt | tr -d ' ')" >> "$GITHUB_OUTPUT"
+          cat code.txt
+      - uses: actions/setup-node@v4
+        if: steps.files.outputs.count != '0'
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        if: steps.files.outputs.count != '0'
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Code Analyzer
+        id: scan
+        if: steps.files.outputs.count != '0'
+        run: |
+          npm install --global @salesforce/cli@2 >/dev/null
+          sf plugins install code-analyzer >/dev/null
+          ARGS=(); while read -r f; do ARGS+=(--target "$f"); done < code.txt
+          sf code-analyzer run --workspace . "${ARGS[@]}" --rule-selector Recommended --output-file scan.json || true
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open("scan.json"))
+          v = d.get("violations", [])
+          high = [x for x in v if x.get("severity", 5) <= 2]
+          lines = [f"{x.get('rule')}: {x.get('message','').strip()} ({os.path.basename((x.get('locations') or [{}])[0].get('file',''))}:{(x.get('locations') or [{}])[0].get('startLine','')})" for x in v[:20]]
+          print("\n".join(lines) or "No issues")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"result={'failure' if high else 'success'}\n")
+          with open("scan-summary.txt", "w") as fh:
+              fh.write(f"code scan: {len(v)} issue(s), {len(high)} high")
+          PY
+          cat scan-summary.txt
+          [[ "$(grep -o '[0-9]* high' scan-summary.txt | cut -d' ' -f1)" == "0" ]] || { echo "::error::$(cat scan-summary.txt)"; exit 1; }
+
   report:
     if: always()
-    needs: [branch-name, target-branch, validate]
+    needs: [branch-name, target-branch, validate, scan]
     runs-on: ubuntu-latest
     env:
       HEAD: ${{ github.head_ref }}
@@ -121,11 +192,12 @@ jobs:
       R_NAME: ${{ needs.branch-name.result }}
       R_TARGET: ${{ needs.target-branch.result }}
       R_VALIDATE: ${{ needs.validate.result }}
+      R_SCAN: ${{ needs.scan.result }}
       SF_DEV_AUTH_URL: ${{ secrets.SF_DEV_AUTH_URL }}
     steps:
       - name: Skip environment branches
         run: |
-          case "$HEAD" in feature/*|bugfix/*|hotfix/*) echo "WORK=true" >> "$GITHUB_ENV";; *) echo "WORK=false" >> "$GITHUB_ENV";; esac
+          case "$HEAD" in feature/*|bugfix/*|hotfix/*|promote/*|release/*|revert/*) echo "WORK=true" >> "$GITHUB_ENV";; *) echo "WORK=false" >> "$GITHUB_ENV";; esac
       - uses: actions/checkout@v4
         if: env.WORK == 'true'
       - uses: actions/setup-node@v4
@@ -142,4 +214,5 @@ jobs:
           python3 scripts/sfapi.py event "$HEAD" pr-checks.yml "$(lvl $R_NAME)" "branch-name: $HEAD matches the convention ($R_NAME)"
           python3 scripts/sfapi.py event "$HEAD" pr-checks.yml "$(lvl $R_TARGET)" "target-branch: $HEAD → $BASE allowed ($R_TARGET)"
           python3 scripts/sfapi.py event "$HEAD" pr-checks.yml "$(lvl $R_VALIDATE)" "validate: check-only deploy to $ENV + RunLocalTests ($R_VALIDATE)"
-          python3 scripts/sfapi.py update "$HEAD" "Checks_Summary__c=branch-name=$R_NAME;target-branch=$R_TARGET;validate=$R_VALIDATE"
+          python3 scripts/sfapi.py event "$HEAD" pr-checks.yml "$(lvl $R_SCAN)" "code scan (advisory): $R_SCAN"
+          python3 scripts/sfapi.py update "$HEAD" "Checks_Summary__c=branch-name=$R_NAME;target-branch=$R_TARGET;validate=$R_VALIDATE;scan=$R_SCAN"
