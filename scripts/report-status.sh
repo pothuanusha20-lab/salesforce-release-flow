@@ -5,11 +5,11 @@
 # Usage: report-status.sh <branch> "<status>" [error-file] [extra field=value pairs...]
 # Example: report-status.sh bugfix/uat/discount "PR Open" "" "PR_Number__c=12" "PR_URL__c='https://...'"
 #
-# Release and back-merge branches (qa, uat, main) have no request record: the script exits quietly.
+# Environment and back-merge branches (qa, uat, main, backmerge/...) have no request record: the script exits quietly.
 set -uo pipefail
 
 BRANCH="$1"; STATUS="$2"; ERRFILE="${3:-}"; shift $(( $# >= 3 ? 3 : $# ))
-case "$BRANCH" in feature/*|bugfix/*|hotfix/*) ;; *) echo "No request record for $BRANCH"; exit 0;; esac
+case "$BRANCH" in feature/*|bugfix/*|hotfix/*|promote/*|release/*|revert/*) ;; *) echo "No request record for $BRANCH"; exit 0;; esac
 
 RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 ERR=""

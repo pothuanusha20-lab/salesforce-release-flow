@@ -121,11 +121,20 @@ def split_xml(text):
     return "".join(head), items, "".join(tail)
 
 
-def describe_xml(path, key, o, t, ours_label, theirs_label):
+KIND_WORDS = {"Profile": "profile", "PermissionSet": "permission set", "CustomLabels": "custom labels"}
+
+
+def top_label(text):
+    """The label people see (permission sets have one; profiles are named by their label already)."""
+    m = re.search(r"^ {4}<label>([^<]+)</label>", text or "", re.M)
+    return m.group(1).strip() if m else ""
+
+
+def describe_xml(path, key, o, t, ours_label, theirs_label, who=None):
     tag, _, ident = key.partition(":")
     what = WHAT.get(tag, tag + " {}").format(ident or tag)
-    who = display_name(path)
-    kind = keyed_kind(path) or "file"
+    who = who or display_name(path)
+    kind = KIND_WORDS.get(keyed_kind(path), "file")
     if o is None:
         return f"Your branch removed {who}'s {what}, and {theirs_label} changed it. Keep yours (removed) or {theirs_label}'s?"
     if t is None:
@@ -133,7 +142,7 @@ def describe_xml(path, key, o, t, ours_label, theirs_label):
     diffs = [k for k in o[4] if o[4].get(k) != t[4].get(k)] or list(o[4])
     mine = ", ".join(f"{k} = {o[4].get(k, '')}" for k in diffs) or "your value"
     theirs = ", ".join(f"{k} = {t[4].get(k, '')}" for k in diffs) or f"{theirs_label}'s value"
-    return (f"Your branch and {theirs_label} both changed {who}'s {what} ({kind.lower()}). You set {mine}; "
+    return (f"Your branch and {theirs_label} both changed {who}'s {what} ({kind}). You set {mine}; "
             f"{theirs_label} has {theirs}. Keep yours or {theirs_label}'s?")
 
 
@@ -178,7 +187,8 @@ def merge_text(path, base, ours, theirs, answers, ours_label="your branch", thei
     """-> (merged_text, open_clashes[list of dict], notes[list of str])"""
     kind = keyed_kind(path)
     split = split_agent if kind == "Agent" else split_xml
-    describe = describe_agent if kind == "Agent" else describe_xml
+    who = top_label(ours) or top_label(theirs) or display_name(path)
+    describe = describe_agent if kind == "Agent" else (lambda *a: describe_xml(*a, who=who))
     bh, bi, _ = split(base or "")
     oh, oi, ot = split(ours or "")
     th, ti, tt = split(theirs or "")
@@ -186,6 +196,7 @@ def merge_text(path, base, ours, theirs, answers, ours_label="your branch", thei
     O = {it[0]: it for it in oi}
     T = {it[0]: it for it in ti}
     chosen, clashes, notes = {}, [], {"theirs": 0, "ours": 0, "answered": 0, "default": 0}
+    defaulted = []
     for k in list(dict.fromkeys([i[0] for i in oi] + [i[0] for i in ti] + [i[0] for i in bi])):
         b, o, t = B.get(k), O.get(k), T.get(k)
         cb, co, ct = (x[2] if x else None for x in (b, o, t))
@@ -203,6 +214,9 @@ def merge_text(path, base, ours, theirs, answers, ours_label="your branch", thei
             if ans in ("mine", "theirs"):
                 chosen[k] = o if ans == "mine" else t
                 notes["answered" if answers.get(cid) else "default"] += 1
+                if not answers.get(cid):
+                    tag, _, ident = k.partition(":")
+                    defaulted.append(WHAT.get(tag, tag + " {}").format(ident or tag) if kind != "Agent" else k)
             else:
                 chosen[k] = o
                 clashes.append({"id": cid, "path": path, "key": k,
@@ -227,8 +241,9 @@ def merge_text(path, base, ours, theirs, answers, ours_label="your branch", thei
     if notes["answered"]:
         note.append(f"{notes['answered']} clash(es) as you chose")
     if notes["default"]:
-        note.append(f"{notes['default']} clash(es) with {theirs_label if default == 'theirs' else ours_label}'s version")
-    return merged, clashes, (f"{display_name(path)}: kept " + ", ".join(note)) if note else ""
+        note.append(f"{notes['default']} clash(es) with {theirs_label if default == 'theirs' else ours_label}'s version"
+                    f" ({'; '.join(defaulted)})")
+    return merged, clashes, (f"{who}: kept " + ", ".join(note)) if note else ""
 
 
 def parse_answers(s):
