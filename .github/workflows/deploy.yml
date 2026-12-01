@@ -11,7 +11,7 @@ on:
     branches: [qa, uat, main]
 
 permissions:
-  contents: read
+  contents: write        # moves the deployed/<env> tag after a successful deploy
   pull-requests: read
 
 jobs:
@@ -64,8 +64,20 @@ jobs:
           mkdir -p changed
           FROM="$BEFORE"
           if [[ "$FROM" =~ ^0+$ ]]; then FROM=$(git rev-list --max-parents=0 HEAD | tail -1); fi
+          # Deploy everything since the last SUCCESSFUL deploy to this org (tag deployed/<env>), not only this
+          # push: a deploy that failed or was cancelled (merges close together) is then included in this one.
+          if DEPLOYED=$(git rev-parse -q --verify "refs/tags/deployed/$ENV_BRANCH^{commit}"); then
+            if git merge-base --is-ancestor "$AFTER" "$DEPLOYED"; then
+              echo "$ENV already has $AFTER (a newer commit, ${DEPLOYED:0:7}, is deployed there): nothing to do"
+              echo "SKIP=yes" >> "$GITHUB_ENV"; SKIP=yes
+            elif git merge-base --is-ancestor "$DEPLOYED" "$AFTER"; then
+              [[ "$DEPLOYED" != "$FROM" ]] && echo "Also deploying earlier merges that were not deployed yet (since ${DEPLOYED:0:7})"
+              FROM="$DEPLOYED"
+            fi
+          fi
           echo "FROM=$FROM" >> "$GITHUB_ENV"
-          sf sgd source delta --from "$FROM" --to "$AFTER" --output-dir changed --source-dir force-app
+          if [[ "${SKIP:-}" == yes ]]; then mkdir -p changed/package; echo '<Package xmlns="http://soap.sforce.com/2006/04/metadata"></Package>' > changed/package/package.xml; else
+          sf sgd source delta --from "$FROM" --to "$AFTER" --output-dir changed --source-dir force-app; fi
           cat changed/package/package.xml
           [[ -f changed/destructiveChanges/destructiveChanges.xml ]] && { echo "Destructive changes:"; cat changed/destructiveChanges/destructiveChanges.xml; } || true
           python3 scripts/org_values.py "$ORG"
@@ -103,6 +115,13 @@ jobs:
               || { echo "Agent $A version $V was published but could not be activated in $ENV: $(jq -r '.message // empty' activate.json | head -c 400)" > errors.txt; exit 1; }
             python3 scripts/sfapi.py event "$HEADREF" deploy.yml success "Agent $A published and activated in $ENV (version $V)" || true
           done
+
+      - name: Remember what is deployed
+        if: success() && env.SKIP != 'yes'
+        run: |
+          git tag -f "deployed/$ENV_BRANCH" "$AFTER"
+          git push -q -f origin "refs/tags/deployed/$ENV_BRANCH" && echo "deployed/$ENV_BRANCH → ${AFTER:0:7}" \
+            || echo "::warning::Could not move tag deployed/$ENV_BRANCH; the next deploy starts from its own push"
 
       - name: Report success
         if: success()
