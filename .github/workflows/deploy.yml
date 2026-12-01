@@ -69,6 +69,8 @@ jobs:
           cat changed/package/package.xml
           [[ -f changed/destructiveChanges/destructiveChanges.xml ]] && { echo "Destructive changes:"; cat changed/destructiveChanges/destructiveChanges.xml; } || true
           python3 scripts/org_values.py "$ORG"
+          # access removed in Git (rollback, merge, deleted lines) is removed in the org too
+          python3 scripts/revoke_removed.py --from "$FROM" --label "$ENV" | tee revoked.txt
           python3 scripts/sfapi.py event "$HEADREF" deploy.yml info "Delta from the merge commit" || true
 
       - name: Deploy with tests

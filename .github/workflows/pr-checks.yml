@@ -87,6 +87,8 @@ jobs:
           cat changed/package/package.xml
           [[ -f changed/destructiveChanges/destructiveChanges.xml ]] && { echo "Destructive changes:"; cat changed/destructiveChanges/destructiveChanges.xml; } || true
           python3 scripts/org_values.py "$ORG"   # values that differ per org (config/org-values.json)
+          # access removed in Git (rollback, merge, deleted lines) must be removed in the org too
+          python3 scripts/revoke_removed.py --from "$MB" --label "$(case "$BASE" in qa) echo QA;; uat) echo UAT;; *) echo Production;; esac)"
 
       - name: Agents (Agent Script) can be deployed to this org
         run: |
